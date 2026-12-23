@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Runtime state & logs
+hevc_encode_state.json
+*.log
+*.tmp
+
+# Game binaries, archives, media & backups
+*.dll
+*.exe
+*.arc
+*.ssq
+*.xwb
+*.xsb
+*.dds
+*.wmv
+*.mp4
+*.bak
+*.orig.bak
+
+# Asphyxia save databases
+*.db
+*.db.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
