@@ -3814,13 +3814,6 @@ def _patch_testmode_v(path: Path) -> str:
     # Insert right before the closing "  </gameOptions>" line
     line_start = txt.rfind("\n", 0, g1) + 1
     new_txt = txt[:line_start] + eol.join(chunks) + eol + txt[line_start:]
-    # Bump <version> so arkmdxp4.dll auto-reseeds /dev/nvram/testmode-v.xml on next boot
-    new_txt = re.sub(
-        r'(<version __type="s32">)(\d+)(</version>)',
-        lambda vm: f"{vm.group(1)}{int(vm.group(2)) + 1}{vm.group(3)}",
-        new_txt,
-        count=1,
-    )
     new_raw = new_txt.encode("cp932")
     _validate_shiftjis_xml(new_raw, path.name)
     _backup_once(path)
