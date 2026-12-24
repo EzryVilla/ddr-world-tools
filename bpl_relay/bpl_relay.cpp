@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -35,8 +36,8 @@ constexpr unsigned short AVS_UDP_PORT_2   = 5924;
 constexpr unsigned short LIBCOMM_UDP_PORT = 6198;
 constexpr unsigned short LIBCOMM_TCP_PORT = 5700;
 constexpr unsigned short UDP_TAG_MAGIC    = 0xB910;
-constexpr DWORD PING_INTERVAL_MS = 15000;
-constexpr DWORD IDLE_TIMEOUT_MS  = 45000;
+constexpr DWORD PING_INTERVAL_MS = 5000;
+constexpr DWORD IDLE_TIMEOUT_MS  = 20000;
 
 struct Config {
   bool enabled = false;
@@ -104,6 +105,14 @@ std::deque<unsigned char> g_pendingTargets;
 
 std::mutex g_streamMutex;
 std::unordered_map<unsigned int, SOCKET> g_streams;
+
+std::mutex g_injectSockMutex;
+std::unordered_map<unsigned int, SOCKET> g_injectSockets;
+
+std::mutex g_beaconMutex;
+std::vector<unsigned char> g_lastBeacon5854;
+std::vector<unsigned char> g_lastBeacon5924;
+std::unordered_set<unsigned char> g_seenPeers;
 
 BindFn        g_realBind        = nullptr;
 SendToFn      g_realSendTo      = nullptr;
@@ -542,10 +551,24 @@ bool StartProxyListener() {
   return true;
 }
 
-void InjectUdpFromVirtualPeer(unsigned char peerId, unsigned short port, const unsigned char* data, size_t len) {
-  if (peerId < 2 || peerId > 254 || len == 0) return;
+void CloseAllInjectSockets() {
+  std::lock_guard<std::mutex> lock(g_injectSockMutex);
+  for (auto& kv : g_injectSockets) {
+    g_realCloseSocket(kv.second);
+  }
+  g_injectSockets.clear();
+}
+
+SOCKET GetOrCreateInjectSocket(unsigned char peerId, unsigned short port) {
+  unsigned int key = (static_cast<unsigned int>(peerId) << 16) | port;
+  {
+    std::lock_guard<std::mutex> lock(g_injectSockMutex);
+    auto it = g_injectSockets.find(key);
+    if (it != g_injectSockets.end()) return it->second;
+  }
+
   SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-  if (s == INVALID_SOCKET) return;
+  if (s == INVALID_SOCKET) return INVALID_SOCKET;
 
   BOOL reuse = TRUE;
   setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
@@ -560,6 +583,31 @@ void InjectUdpFromVirtualPeer(unsigned char peerId, unsigned short port, const u
     g_realBind(s, reinterpret_cast<sockaddr*>(&src), sizeof(src));
   }
 
+  std::lock_guard<std::mutex> lock(g_injectSockMutex);
+  auto it = g_injectSockets.find(key);
+  if (it != g_injectSockets.end()) {
+    g_realCloseSocket(s);
+    return it->second;
+  }
+  g_injectSockets[key] = s;
+  return s;
+}
+
+void InvalidateInjectSocket(unsigned char peerId, unsigned short port, SOCKET badSock) {
+  unsigned int key = (static_cast<unsigned int>(peerId) << 16) | port;
+  std::lock_guard<std::mutex> lock(g_injectSockMutex);
+  auto it = g_injectSockets.find(key);
+  if (it != g_injectSockets.end() && it->second == badSock) {
+    g_realCloseSocket(it->second);
+    g_injectSockets.erase(it);
+  }
+}
+
+void InjectUdpFromVirtualPeer(unsigned char peerId, unsigned short port, const unsigned char* data, size_t len) {
+  if (peerId < 2 || peerId > 254 || len == 0) return;
+  SOCKET s = GetOrCreateInjectSocket(peerId, port);
+  if (s == INVALID_SOCKET) return;
+
   unsigned long destIp = 0;
   if (port == AVS_UDP_PORT_1) destIp = g_udpBindIp5854.load();
   else if (port == AVS_UDP_PORT_2) destIp = g_udpBindIp5924.load();
@@ -572,6 +620,9 @@ void InjectUdpFromVirtualPeer(unsigned char peerId, unsigned short port, const u
 
   int sent = g_realSendTo(s, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
                           reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+  if (sent == SOCKET_ERROR) {
+    InvalidateInjectSocket(peerId, port, s);
+  }
   bool shouldLog = false;
   if (port == LIBCOMM_UDP_PORT) shouldLog = (g_udp6198RxLogCount.fetch_add(1) < 10);
   else if (port == LIBCOMM_TCP_PORT) shouldLog = (g_udp5700RxLogCount.fetch_add(1) < 10);
@@ -579,7 +630,20 @@ void InjectUdpFromVirtualPeer(unsigned char peerId, unsigned short port, const u
   if (shouldLog) {
     Log("UDP RX peer=%u port=%u len=%zu -> inject=%d", peerId, port, len, sent);
   }
-  g_realCloseSocket(s);
+}
+
+void SendTaggedUdpBroadcast(unsigned short port, const unsigned char* data, size_t len);
+
+void ReplayCachedBeacons(bool include5854) {
+  std::vector<unsigned char> b5854;
+  std::vector<unsigned char> b5924;
+  {
+    std::lock_guard<std::mutex> lock(g_beaconMutex);
+    if (include5854) b5854 = g_lastBeacon5854;
+    b5924 = g_lastBeacon5924;
+  }
+  if (!b5854.empty()) SendTaggedUdpBroadcast(AVS_UDP_PORT_1, b5854.data(), b5854.size());
+  if (!b5924.empty()) SendTaggedUdpBroadcast(AVS_UDP_PORT_2, b5924.data(), b5924.size());
 }
 
 bool HandleHelloAck(const std::vector<unsigned char>& payload) {
@@ -607,7 +671,7 @@ DWORD WINAPI RelayThread(LPVOID) {
     return 0;
   }
 
-  DWORD backoffMs = 2000;
+  DWORD backoffMs = 1000;
   bool loggedWaitingOff = false;
   while (g_running.load()) {
     std::string activeRoom;
@@ -617,7 +681,7 @@ DWORD WINAPI RelayThread(LPVOID) {
         Log("Waiting for TEST -> NETWORK OPTIONS -> PAIRING GROUP (currently OFF or initializing)...");
         loggedWaitingOff = true;
       }
-      Sleep(1000);
+      Sleep(500);
       continue;
     }
     loggedWaitingOff = false;
@@ -637,7 +701,7 @@ DWORD WINAPI RelayThread(LPVOID) {
     if (getaddrinfo(g_config.host.c_str(), portStr, &hints, &res) != 0 || !res) {
       g_realCloseSocket(sock);
       Sleep(backoffMs);
-      if (backoffMs < 10000) backoffMs += 2000;
+      if (backoffMs < 5000) backoffMs += 1000;
       continue;
     }
 
@@ -649,11 +713,11 @@ DWORD WINAPI RelayThread(LPVOID) {
     if (connRes == SOCKET_ERROR) {
       g_realCloseSocket(sock);
       Sleep(backoffMs);
-      if (backoffMs < 10000) backoffMs += 2000;
+      if (backoffMs < 5000) backoffMs += 1000;
       continue;
     }
 
-    backoffMs = 2000;
+    backoffMs = 1000;
     sockaddr_in localName{};
     int localLen = sizeof(localName);
     if (getsockname(sock, reinterpret_cast<sockaddr*>(&localName), &localLen) == 0 &&
@@ -662,6 +726,8 @@ DWORD WINAPI RelayThread(LPVOID) {
     }
     BOOL nodelay = TRUE;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    BOOL keepalive = TRUE;
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
     {
       std::lock_guard<std::mutex> lock(g_relaySendMutex);
       g_relaySocket = sock;
@@ -737,6 +803,12 @@ DWORD WINAPI RelayThread(LPVOID) {
             connectionOk = false;
             break;
           }
+          {
+            std::lock_guard<std::mutex> lock(g_beaconMutex);
+            g_seenPeers.clear();
+          }
+          // Immediately announce ourselves using cached boot/pairing beacons
+          ReplayCachedBeacons(true);
         } else if (type == FRAME_UDP_BCAST && payload.size() > 1) {
           unsigned char srcPeerId = payload[0];
           g_lastSeenUdpPeerId.store(srcPeerId);
@@ -749,6 +821,17 @@ DWORD WINAPI RelayThread(LPVOID) {
             bodyLen -= 4;
           }
           InjectUdpFromVirtualPeer(srcPeerId, udpPort, body, bodyLen);
+          // First time we hear from a newly-joined peer, immediately reply with our latest 5924 beacon
+          if (udpPort == AVS_UDP_PORT_1 || udpPort == AVS_UDP_PORT_2) {
+            bool isNewPeer = false;
+            {
+              std::lock_guard<std::mutex> lock(g_beaconMutex);
+              isNewPeer = g_seenPeers.insert(srcPeerId).second;
+            }
+            if (isNewPeer) {
+              ReplayCachedBeacons(false);
+            }
+          }
         } else if (type == FRAME_TCP_OPEN && payload.size() >= 5) {
           unsigned int streamId = (static_cast<unsigned int>(payload[0]) << 24) |
                                   (static_cast<unsigned int>(payload[1]) << 16) |
@@ -950,6 +1033,7 @@ DWORD WINAPI RelayThread(LPVOID) {
     }
     g_realCloseSocket(sock);
     CloseAllStreams();
+    CloseAllInjectSockets();
     Log("Disconnected from relay; reconnecting in %ums", backoffMs);
     Sleep(backoffMs);
   }
@@ -973,7 +1057,14 @@ bool IsBroadcastAddr(const sockaddr* address) {
 }
 
 void SendTaggedUdpBroadcast(unsigned short port, const unsigned char* data, size_t len) {
-  if (!g_authenticated.load() || len == 0 || len + 5 > FRAME_MAX) return;
+  if (len == 0 || len + 5 > FRAME_MAX) return;
+  // Cache latest AVS2 pairing beacons even before HELLO_ACK so boot broadcasts are never lost
+  if (port == AVS_UDP_PORT_1 || port == AVS_UDP_PORT_2) {
+    std::lock_guard<std::mutex> lock(g_beaconMutex);
+    if (port == AVS_UDP_PORT_1) g_lastBeacon5854.assign(data, data + len);
+    else g_lastBeacon5924.assign(data, data + len);
+  }
+  if (!g_authenticated.load()) return;
   std::vector<unsigned char> payload(4 + len);
   payload[0] = static_cast<unsigned char>((UDP_TAG_MAGIC >> 8) & 0xff);
   payload[1] = static_cast<unsigned char>(UDP_TAG_MAGIC & 0xff);
