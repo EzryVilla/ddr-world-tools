@@ -38,6 +38,8 @@ struct Config {
   bool enabled = false;
   bool allowLan = true;
   bool log = true;
+  bool autoRoom = true;
+  bool autoSide = true;
   std::string host = "127.0.0.1";
   unsigned short port = 5700;
   std::string room = "default";
@@ -45,6 +47,9 @@ struct Config {
   std::string name;
   int side = 1;
 };
+
+using GetTestModeS32Fn = int (*)(const char*);
+GetTestModeS32Fn g_getTestModeS32 = nullptr;
 
 using BindFn        = int (WSAAPI*)(SOCKET, const sockaddr*, int);
 using SendToFn      = int (WSAAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
@@ -224,12 +229,75 @@ void LoadConfig() {
   g_config.log      = ReadIni("log", "1") != "0";
   g_config.host     = Trim(ReadIni("host", "127.0.0.1"));
   g_config.port     = static_cast<unsigned short>(atoi(ReadIni("port", "5700").c_str()));
-  g_config.room     = Trim(ReadIni("room", "default"));
-  if (g_config.room.empty()) g_config.room = "default";
-  g_config.pcbid    = ParsePcbid();
-  g_config.side     = atoi(ReadIni("side", "1").c_str()) == 2 ? 2 : 1;
-  g_config.name     = Trim(ReadIni("name", ""));
+
+  std::string roomVal = Trim(ReadIni("room", "auto"));
+  if (roomVal.empty() || _stricmp(roomVal.c_str(), "auto") == 0) {
+    g_config.autoRoom = true;
+    g_config.room = "";
+  } else {
+    g_config.autoRoom = false;
+    g_config.room = roomVal;
+  }
+
+  std::string sideVal = Trim(ReadIni("side", "auto"));
+  if (sideVal.empty() || _stricmp(sideVal.c_str(), "auto") == 0) {
+    g_config.autoSide = true;
+    g_config.side = 1;
+  } else {
+    g_config.autoSide = false;
+    g_config.side = atoi(sideVal.c_str()) == 2 ? 2 : 1;
+  }
+
+  g_config.pcbid = ParsePcbid();
+  g_config.name  = Trim(ReadIni("name", ""));
   if (g_config.name.empty()) g_config.name = g_config.pcbid;
+}
+
+GetTestModeS32Fn ResolveTestModeGetter() {
+  if (g_getTestModeS32) return g_getTestModeS32;
+  const char* mods[] = { "arkmdxp4.dll", "arkmdxbio2.dll", "arkmdxp3.dll" };
+  for (const char* name : mods) {
+    HMODULE h = GetModuleHandleA(name);
+    if (!h) continue;
+    auto fn = reinterpret_cast<GetTestModeS32Fn>(GetProcAddress(h, "arkGetTestModeSettingsS32"));
+    if (fn) {
+      g_getTestModeS32 = fn;
+      Log("Resolved arkGetTestModeSettingsS32 from %s", name);
+      return fn;
+    }
+  }
+  return nullptr;
+}
+
+bool ReadActiveRoomAndSide(std::string* outRoom, int* outSide) {
+  GetTestModeS32Fn getter = (g_config.autoRoom || g_config.autoSide) ? ResolveTestModeGetter() : nullptr;
+
+  if (g_config.autoRoom) {
+    if (!getter) return false;
+    int grp = getter("/networkOptions/matching_group/current");
+    if (grp <= 0) return false; // PAIRING GROUP = OFF
+    if (grp >= 1 && grp <= 26) {
+      char ch = static_cast<char>('a' + (grp - 1));
+      *outRoom = std::string(1, ch);
+    } else {
+      *outRoom = "group-" + std::to_string(grp);
+    }
+  } else {
+    *outRoom = g_config.room;
+  }
+
+  if (g_config.autoSide) {
+    if (!getter) {
+      *outSide = 1;
+    } else {
+      // matching_side: 0 = LEFT (Host, side 1), 1 = RIGHT (Guest, side 2)
+      int rawSide = getter("/networkOptions/matching_side/current");
+      *outSide = (rawSide == 1) ? 2 : 1;
+    }
+  } else {
+    *outSide = g_config.side;
+  }
+  return true;
 }
 
 bool SendAllRaw(SOCKET sock, const unsigned char* data, size_t len) {
@@ -487,7 +555,20 @@ DWORD WINAPI RelayThread(LPVOID) {
   }
 
   DWORD backoffMs = 2000;
+  bool loggedWaitingOff = false;
   while (g_running.load()) {
+    std::string activeRoom;
+    int activeSide = 1;
+    if (!ReadActiveRoomAndSide(&activeRoom, &activeSide)) {
+      if (!loggedWaitingOff) {
+        Log("Waiting for TEST -> NETWORK OPTIONS -> PAIRING GROUP (currently OFF or initializing)...");
+        loggedWaitingOff = true;
+      }
+      Sleep(1000);
+      continue;
+    }
+    loggedWaitingOff = false;
+
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET) {
       Sleep(backoffMs);
@@ -529,18 +610,19 @@ DWORD WINAPI RelayThread(LPVOID) {
     snprintf(hello, sizeof(hello),
              "{\"pcbid\":\"%s\",\"room\":\"%s\",\"side\":%d,\"name\":\"%s\"}",
              JsonEscape(g_config.pcbid).c_str(),
-             JsonEscape(g_config.room).c_str(),
-             g_config.side,
+             JsonEscape(activeRoom).c_str(),
+             activeSide,
              JsonEscape(g_config.name).c_str());
     SendRelayFrame(FRAME_HELLO, reinterpret_cast<const unsigned char*>(hello), strlen(hello));
     Log("Connected to relay %s:%u (room=%s side=%d)",
-        g_config.host.c_str(), g_config.port, g_config.room.c_str(), g_config.side);
+        g_config.host.c_str(), g_config.port, activeRoom.c_str(), activeSide);
 
     u_long nonblocking = 1;
     ioctlsocket(sock, FIONBIO, &nonblocking);
 
     DWORD lastPing = GetTickCount();
     DWORD lastActivity = lastPing;
+    DWORD lastMenuPoll = lastPing;
     std::vector<unsigned char> readBuffer;
     bool connectionOk = true;
 
@@ -702,6 +784,22 @@ DWORD WINAPI RelayThread(LPVOID) {
       }
 
       DWORD now = GetTickCount();
+      if ((g_config.autoRoom || g_config.autoSide) && (now - lastMenuPoll >= 1500)) {
+        lastMenuPoll = now;
+        std::string curRoom;
+        int curSide = 1;
+        if (!ReadActiveRoomAndSide(&curRoom, &curSide)) {
+          Log("PAIRING GROUP set to OFF; disconnecting from relay");
+          connectionOk = false;
+          break;
+        }
+        if (curRoom != activeRoom || curSide != activeSide) {
+          Log("Test Menu changed (room %s->%s, side %d->%d); reconnecting",
+              activeRoom.c_str(), curRoom.c_str(), activeSide, curSide);
+          connectionOk = false;
+          break;
+        }
+      }
       if (now - lastPing >= PING_INTERVAL_MS) {
         if (!SendRelayFrame(FRAME_PING, nullptr, 0)) {
           connectionOk = false;
