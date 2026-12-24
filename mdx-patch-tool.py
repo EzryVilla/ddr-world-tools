@@ -3197,15 +3197,19 @@ def build_service_menu_bpl_loop(
     emit(b"\x83\xFA" + bytes([ts_total]))
     jcc32(0x85, "loop_pass")
 
-    # Save callee/arg regs (6 pushes = 48B + sub rsp, 0x28 = 88B -> 16B aligned after call)
+    # Save callee/arg regs (6 pushes = 48B + sub rsp, 0x38 = 104B -> 16B aligned after call; [rsp+0x20]=out_val)
     emit(b"\x51\x52\x53\x56\x57\x41\x54")  # push rcx, rdx, rbx, rsi, rdi, r12
-    emit(b"\x48\x83\xEC\x28")              # sub rsp, 0x28
+    emit(b"\x48\x83\xEC\x38")              # sub rsp, 0x38
 
-    # if (arkGetTestModeSettingsS32("/gameOptions/bpl_loop/current") == 0) goto loop_restore
+    # int val = 0; if (arkGetTestModeSettingsS32("/gameOptions/bpl_loop/current", &val) != 0 || val == 0) goto loop_restore
+    emit(b"\xC7\x44\x24\x20\x00\x00\x00\x00")  # mov dword ptr [rsp+0x20], 0
     emit_rip32_lbl(b"\x48\x8D\x0D", "str_bpl_loop")
+    emit(b"\x48\x8D\x54\x24\x20")              # lea rdx, [rsp+0x20]
     emit_rip32_rva(b"\xFF\x15", get_int_iat_rva)
     emit(b"\x85\xC0")
-    jcc32(0x84, "loop_restore")
+    jcc32(0x85, "loop_restore")                # jne loop_restore (error)
+    emit(b"\x83\x7C\x24\x20\x00")              # cmp dword ptr [rsp+0x20], 0
+    jcc32(0x84, "loop_restore")                # je loop_restore (OFF)
 
     # rax = **[rva_game]
     emit_rip32_rva(b"\x48\x8B\x05", rva_game)
@@ -3222,8 +3226,8 @@ def build_service_menu_bpl_loop(
     # *(int*)(rax + off_stage) = 0
     emit(b"\xC7\x40" + bytes([off_stage]) + b"\x00\x00\x00\x00")
 
-    # Rewrite saved edx on stack (rsp+0x28 + 4*8 = rsp+0x48) to ts_loop
-    emit(b"\xC7\x44\x24\x48" + struct.pack("<I", ts_loop))
+    # Rewrite saved edx on stack (rsp+0x38 + 4*8 = rsp+0x58) to ts_loop
+    emit(b"\xC7\x44\x24\x58" + struct.pack("<I", ts_loop))
 
     # Resolve active matching-set name std::string at rax+0x60 (capacity at rax+0x78)
     # rbx = (*(u64*)(rax+0x78) >= 0x10) ? *(char**)(rax+0x60) : (char*)(rax+0x60)
@@ -3273,7 +3277,7 @@ def build_service_menu_bpl_loop(
     jcc8(0xEB, "set_loop")
 
     mark("loop_restore")
-    emit(b"\x48\x83\xC4\x28")
+    emit(b"\x48\x83\xC4\x38")
     emit(b"\x41\x5C\x5F\x5E\x5B\x5A\x59")  # pop r12, rdi, rsi, rbx, rdx, rcx
     mark("loop_pass")
     jmp32_rva(finish_rva)
@@ -3334,11 +3338,15 @@ def build_service_menu_bpl_loop(
     jmp32_lbl("skip_ret")
 
     mark("state_match")
-    # Check Service Menu toggle: arkGetTestModeSettingsS32("/gameOptions/bpl_skip/current")
+    # Check Service Menu toggle: arkGetTestModeSettingsS32("/gameOptions/bpl_skip/current", &val)
+    emit(b"\xC7\x44\x24\x20\x00\x00\x00\x00")  # mov dword ptr [rsp+0x20], 0
     emit_rip32_lbl(b"\x48\x8D\x0D", "str_bpl_skip")
+    emit(b"\x48\x8D\x54\x24\x20")              # lea rdx, [rsp+0x20]
     emit_rip32_rva(b"\xFF\x15", get_int_iat_rva)
     emit(b"\x85\xC0")
-    jcc32(0x84, "skip_reset_hold")
+    jcc32(0x85, "skip_reset_hold")             # jne (error)
+    emit(b"\x83\x7C\x24\x20\x00")              # cmp dword ptr [rsp+0x20], 0
+    jcc32(0x84, "skip_reset_hold")             # je (OFF)
 
     # Poll P1 (0) and P2 (1) START via io_state bit 0 AND arkMDXGetStart(p, &b1, &b2)
     emit(b"\x31\xFF")                      # xor edi, edi (p = 0)
@@ -3513,14 +3521,18 @@ def verify_bpl_loop_live_x64(pe: PEImage, baked_buf: bytearray, meta: dict[str, 
         toggle_vals = {"/gameOptions/bpl_loop/current": 0, "/gameOptions/bpl_skip/current": 0}
         captured = {"finish_next": -1, "adv_target": -1, "start_pressed": 0}
 
-        GET_INT_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_char_p)
+        GET_INT_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int32))
         GET_START_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8))
         FINISH_T = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint32)
         ADV_T = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint32)
 
         @GET_INT_T
-        def mock_get_int(path_b: bytes) -> int:
-            return toggle_vals.get(path_b.decode("ascii"), 0)
+        def mock_get_int(path_b: bytes, out_ptr) -> int:
+            key = path_b.decode("ascii")
+            if key not in toggle_vals:
+                return 1
+            out_ptr[0] = toggle_vals[key]
+            return 0
 
         @GET_START_T
         def mock_get_start(player: int, b1, b2) -> int:

@@ -48,7 +48,7 @@ struct Config {
   int side = 1;
 };
 
-using GetTestModeS32Fn = int (*)(const char*);
+using GetTestModeS32Fn = int (*)(const char*, int*);
 GetTestModeS32Fn g_getTestModeS32 = nullptr;
 
 using BindFn        = int (WSAAPI*)(SOCKET, const sockaddr*, int);
@@ -274,7 +274,8 @@ bool ReadActiveRoomAndSide(std::string* outRoom, int* outSide) {
 
   if (g_config.autoRoom) {
     if (!getter) return false;
-    int grp = getter("/networkOptions/matching_group/current");
+    int grp = 0;
+    if (getter("networkOptions/matching_group/current", &grp) != 0) return false;
     if (grp <= 0) return false; // PAIRING GROUP = OFF
     if (grp >= 1 && grp <= 26) {
       char ch = static_cast<char>('a' + (grp - 1));
@@ -291,8 +292,12 @@ bool ReadActiveRoomAndSide(std::string* outRoom, int* outSide) {
       *outSide = 1;
     } else {
       // matching_side: 0 = LEFT (Host, side 1), 1 = RIGHT (Guest, side 2)
-      int rawSide = getter("/networkOptions/matching_side/current");
-      *outSide = (rawSide == 1) ? 2 : 1;
+      int rawSide = 0;
+      if (getter("networkOptions/matching_side/current", &rawSide) == 0) {
+        *outSide = (rawSide == 1) ? 2 : 1;
+      } else {
+        *outSide = 1;
+      }
     }
   } else {
     *outSide = g_config.side;
