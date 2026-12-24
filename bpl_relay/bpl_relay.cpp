@@ -30,7 +30,9 @@ constexpr unsigned char FRAME_PING         = 0x08;
 constexpr unsigned char FRAME_PONG         = 0x09;
 
 constexpr size_t FRAME_MAX = 64 * 1024;
+constexpr unsigned short PAIRING_PORT = 5703;
 constexpr unsigned short LIBCOMM_PORT = 6198;
+constexpr unsigned short UDP_TAG_MAGIC = 0xB910;
 constexpr DWORD PING_INTERVAL_MS = 15000;
 constexpr DWORD IDLE_TIMEOUT_MS  = 45000;
 
@@ -72,8 +74,11 @@ std::atomic<bool> g_running{ true };
 std::atomic<bool> g_authenticated{ false };
 std::atomic<unsigned char> g_lastSeenUdpPeerId{ 2 };
 std::atomic<unsigned int> g_nextStreamId{ 1 };
-std::atomic<unsigned long> g_libcommUdpBindIp{ 0 };
+std::atomic<unsigned long> g_udpBindIp5703{ 0 };
+std::atomic<unsigned long> g_udpBindIp6198{ 0 };
 std::atomic<unsigned long> g_libcommTcpBindIp{ 0 };
+std::atomic<unsigned int> g_udpTxLogCount{ 0 };
+std::atomic<unsigned int> g_udpRxLogCount{ 0 };
 
 std::mutex g_relaySendMutex;
 SOCKET g_relaySocket = INVALID_SOCKET;
@@ -512,7 +517,7 @@ bool StartProxyListener() {
   return true;
 }
 
-void InjectUdpFromVirtualPeer(unsigned char peerId, const unsigned char* data, size_t len) {
+void InjectUdpFromVirtualPeer(unsigned char peerId, unsigned short port, const unsigned char* data, size_t len) {
   if (peerId < 2 || peerId > 254 || len == 0) return;
   SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (s == INVALID_SOCKET) return;
@@ -520,24 +525,27 @@ void InjectUdpFromVirtualPeer(unsigned char peerId, const unsigned char* data, s
   BOOL reuse = TRUE;
   setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
-  // Bind source to 127.0.0.<peerId> so LibComm sees a distinct peer IP via recvfrom()
+  // Bind source to 127.0.0.<peerId> so AVS2/LibComm sees a distinct peer IP via recvfrom()
   sockaddr_in src{};
   src.sin_family = AF_INET;
-  src.sin_port = htons(LIBCOMM_PORT);
+  src.sin_port = htons(port);
   src.sin_addr.s_addr = htonl((127UL << 24) | peerId);
   if (g_realBind(s, reinterpret_cast<sockaddr*>(&src), sizeof(src)) == SOCKET_ERROR) {
     src.sin_port = 0;
     g_realBind(s, reinterpret_cast<sockaddr*>(&src), sizeof(src));
   }
 
-  unsigned long destIp = g_libcommUdpBindIp.load();
+  unsigned long destIp = (port == PAIRING_PORT) ? g_udpBindIp5703.load() : g_udpBindIp6198.load();
   sockaddr_in dst{};
   dst.sin_family = AF_INET;
-  dst.sin_port = htons(LIBCOMM_PORT);
+  dst.sin_port = htons(port);
   dst.sin_addr.s_addr = (destIp != 0) ? destIp : htonl(INADDR_LOOPBACK);
 
-  g_realSendTo(s, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
-               reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+  int sent = g_realSendTo(s, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+                          reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+  if (g_udpRxLogCount.fetch_add(1) < 10) {
+    Log("UDP RX peer=%u port=%u len=%zu -> inject=%d", peerId, port, len, sent);
+  }
   g_realCloseSocket(s);
 }
 
@@ -683,7 +691,15 @@ DWORD WINAPI RelayThread(LPVOID) {
         } else if (type == FRAME_UDP_BCAST && payload.size() > 1) {
           unsigned char srcPeerId = payload[0];
           g_lastSeenUdpPeerId.store(srcPeerId);
-          InjectUdpFromVirtualPeer(srcPeerId, payload.data() + 1, payload.size() - 1);
+          const unsigned char* body = payload.data() + 1;
+          size_t bodyLen = payload.size() - 1;
+          unsigned short udpPort = LIBCOMM_PORT;
+          if (bodyLen > 4 && body[0] == ((UDP_TAG_MAGIC >> 8) & 0xff) && body[1] == (UDP_TAG_MAGIC & 0xff)) {
+            udpPort = static_cast<unsigned short>((static_cast<unsigned short>(body[2]) << 8) | body[3]);
+            body += 4;
+            bodyLen -= 4;
+          }
+          InjectUdpFromVirtualPeer(srcPeerId, udpPort, body, bodyLen);
         } else if (type == FRAME_TCP_OPEN && payload.size() >= 5) {
           unsigned int streamId = (static_cast<unsigned int>(payload[0]) << 24) |
                                   (static_cast<unsigned int>(payload[1]) << 16) |
@@ -837,10 +853,28 @@ unsigned short GetPort(const sockaddr* address) {
   return ntohs(reinterpret_cast<const sockaddr_in*>(address)->sin_port);
 }
 
+bool IsRelayUdpPort(unsigned short port) {
+  return port == PAIRING_PORT || port == LIBCOMM_PORT;
+}
+
 bool IsBroadcastAddr(const sockaddr* address) {
   if (!address || address->sa_family != AF_INET) return false;
   unsigned long ip = ntohl(reinterpret_cast<const sockaddr_in*>(address)->sin_addr.S_un.S_addr);
-  return ip == INADDR_BROADCAST || (ip & 0xff) == 255;
+  return ip == INADDR_BROADCAST || (ip & 0xff) == 255 || ((ip >> 28) == 0xE);
+}
+
+void SendTaggedUdpBroadcast(unsigned short port, const unsigned char* data, size_t len) {
+  if (!g_authenticated.load() || len == 0 || len + 5 > FRAME_MAX) return;
+  std::vector<unsigned char> payload(4 + len);
+  payload[0] = static_cast<unsigned char>((UDP_TAG_MAGIC >> 8) & 0xff);
+  payload[1] = static_cast<unsigned char>(UDP_TAG_MAGIC & 0xff);
+  payload[2] = static_cast<unsigned char>((port >> 8) & 0xff);
+  payload[3] = static_cast<unsigned char>(port & 0xff);
+  memcpy(payload.data() + 4, data, len);
+  if (g_udpTxLogCount.fetch_add(1) < 10) {
+    Log("UDP TX port=%u len=%zu", port, len);
+  }
+  SendRelayFrame(FRAME_UDP_BCAST, payload.data(), payload.size());
 }
 
 unsigned char ExtractVirtualPeerId(const sockaddr* address) {
@@ -855,13 +889,18 @@ unsigned char ExtractVirtualPeerId(const sockaddr* address) {
 
 extern "C" int WSAAPI HookedBind(SOCKET s, const sockaddr* name, int namelen) {
   int res = g_realBind(s, name, namelen);
-  if (res == 0 && name && name->sa_family == AF_INET && GetPort(name) == LIBCOMM_PORT) {
+  unsigned short port = GetPort(name);
+  if (res == 0 && name && name->sa_family == AF_INET && IsRelayUdpPort(port)) {
     int sockType = 0;
     int optLen = sizeof(sockType);
     if (getsockopt(s, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&sockType), &optLen) == 0) {
       unsigned long ip = reinterpret_cast<const sockaddr_in*>(name)->sin_addr.S_un.S_addr;
-      if (sockType == SOCK_DGRAM) g_libcommUdpBindIp.store(ip);
-      else if (sockType == SOCK_STREAM) g_libcommTcpBindIp.store(ip);
+      if (sockType == SOCK_DGRAM) {
+        if (port == PAIRING_PORT) g_udpBindIp5703.store(ip);
+        else g_udpBindIp6198.store(ip);
+      } else if (sockType == SOCK_STREAM && port == LIBCOMM_PORT) {
+        g_libcommTcpBindIp.store(ip);
+      }
     }
   }
   return res;
@@ -869,9 +908,10 @@ extern "C" int WSAAPI HookedBind(SOCKET s, const sockaddr* name, int namelen) {
 
 extern "C" int WSAAPI HookedSendTo(SOCKET s, const char* buf, int len, int flags,
                                    const sockaddr* to, int tolen) {
-  if (g_config.enabled && GetPort(to) == LIBCOMM_PORT && IsBroadcastAddr(to)) {
-    if (g_authenticated.load() && len > 0 && static_cast<size_t>(len) < FRAME_MAX) {
-      SendRelayFrame(FRAME_UDP_BCAST, reinterpret_cast<const unsigned char*>(buf), static_cast<size_t>(len));
+  unsigned short port = GetPort(to);
+  if (g_config.enabled && IsRelayUdpPort(port) && IsBroadcastAddr(to)) {
+    if (len > 0) {
+      SendTaggedUdpBroadcast(port, reinterpret_cast<const unsigned char*>(buf), static_cast<size_t>(len));
     }
     if (!g_config.allowLan) return len;
   }
@@ -882,17 +922,18 @@ extern "C" int WSAAPI HookedWsaSendTo(SOCKET s, LPWSABUF buffers, DWORD bufferCo
                                       LPDWORD bytesSent, DWORD flags, const sockaddr* to,
                                       int tolen, LPWSAOVERLAPPED overlapped,
                                       LPWSAOVERLAPPED_COMPLETION_ROUTINE completion) {
-  if (g_config.enabled && GetPort(to) == LIBCOMM_PORT && IsBroadcastAddr(to)) {
+  unsigned short port = GetPort(to);
+  if (g_config.enabled && IsRelayUdpPort(port) && IsBroadcastAddr(to)) {
     size_t total = 0;
     for (DWORD i = 0; i < bufferCount; ++i) total += buffers[i].len;
-    if (g_authenticated.load() && total > 0 && total < FRAME_MAX) {
+    if (total > 0 && total + 5 <= FRAME_MAX) {
       std::vector<unsigned char> payload(total);
       size_t off = 0;
       for (DWORD i = 0; i < bufferCount; ++i) {
         memcpy(payload.data() + off, buffers[i].buf, buffers[i].len);
         off += buffers[i].len;
       }
-      SendRelayFrame(FRAME_UDP_BCAST, payload.data(), payload.size());
+      SendTaggedUdpBroadcast(port, payload.data(), payload.size());
     }
     if (!g_config.allowLan) {
       if (bytesSent) *bytesSent = static_cast<DWORD>(total);
@@ -976,24 +1017,26 @@ void PatchIatModule(HMODULE module, const std::vector<HookEntry>& hooks) {
   while (descriptor->Name) {
     const char* dllName = reinterpret_cast<const char*>(base + descriptor->Name);
     if (_stricmp(dllName, "ws2_32.dll") == 0) {
-      auto* origThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base +
-        (descriptor->OriginalFirstThunk ? descriptor->OriginalFirstThunk : descriptor->FirstThunk));
       auto* firstThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->FirstThunk);
-      for (; origThunk->u1.AddressOfData; ++origThunk, ++firstThunk) {
-        if (IMAGE_SNAP_BY_ORDINAL(origThunk->u1.Ordinal)) continue;
-        auto* imp = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
+      int patched = 0;
+      for (; firstThunk->u1.Function; ++firstThunk) {
+        FARPROC current = reinterpret_cast<FARPROC>(firstThunk->u1.Function);
         for (const HookEntry& hook : hooks) {
-          if (!hook.address || strcmp(imp->Name, hook.name) != 0) continue;
-          FARPROC current = reinterpret_cast<FARPROC>(firstThunk->u1.Function);
-          if (current == hook.address) {
-            DWORD oldProtect = 0;
-            if (VirtualProtect(&firstThunk->u1.Function, sizeof(FARPROC), PAGE_EXECUTE_READWRITE, &oldProtect)) {
-              firstThunk->u1.Function = reinterpret_cast<ULONG_PTR>(hook.hook);
-              VirtualProtect(&firstThunk->u1.Function, sizeof(FARPROC), oldProtect, &oldProtect);
-            }
+          if (!hook.address || current != hook.address) continue;
+          DWORD oldProtect = 0;
+          if (VirtualProtect(&firstThunk->u1.Function, sizeof(FARPROC), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            firstThunk->u1.Function = reinterpret_cast<ULONG_PTR>(hook.hook);
+            VirtualProtect(&firstThunk->u1.Function, sizeof(FARPROC), oldProtect, &oldProtect);
+            ++patched;
           }
           break;
         }
+      }
+      if (patched > 0) {
+        char modPath[MAX_PATH] = {};
+        GetModuleFileNameA(module, modPath, MAX_PATH);
+        const char* baseName = strrchr(modPath, '\\');
+        Log("Patched %d ws2_32 IAT slot(s) in %s", patched, baseName ? baseName + 1 : modPath);
       }
     }
     ++descriptor;
