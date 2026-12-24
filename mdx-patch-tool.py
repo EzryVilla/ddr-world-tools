@@ -723,6 +723,7 @@ BAKED_PATCH_NAMES: set[str] = {
     "Increase Song Limit",
     "Split SSQ Table (GF + Stock)",
     "Service Menu Offset Adjustments",
+    "Service Menu BPL Loop & Skip Song",
     '"NOW LOADING" Screen Optimization',
     '"Real Speed" Calculations Fix',
     "Anytime Speedmod Adjustment",
@@ -996,6 +997,23 @@ def cmd_bake(
             written_ranges[dname].append((off, off + len(ena), f"{entry['name']} #{idx}"))
 
     # Atomic writes
+    bpl_sec_va, bpl_sec_raw = ensure_bpl_exec_section(buffers["gamemdx.dll"])
+    bpl_entry, bpl_meta = build_service_menu_bpl_loop(stock_game_pe, bpl_sec_va, bpl_sec_raw)
+    for idx, p in enumerate(bpl_entry["patches"]):
+        off = p["offset"]
+        dis = bytes.fromhex(p["dataDisabled"])
+        ena = bytes.fromhex(p["dataEnabled"])
+        if len(dis) != len(ena):
+            raise RuntimeError(f"Bake {bpl_entry['name']} #{idx}: length mismatch at 0x{off:X}")
+        buf = buffers["gamemdx.dll"]
+        if bytes(buf[off:off + len(dis)]) != dis:
+            raise RuntimeError(f"Bake {bpl_entry['name']} #{idx}: stock byte mismatch at 0x{off:X}")
+        for s, e_end, prev_lbl in written_ranges["gamemdx.dll"]:
+            if s < off + len(ena) and e_end > off:
+                raise RuntimeError(f"Bake overlap in gamemdx.dll: {bpl_entry['name']} #{idx} vs {prev_lbl}")
+        buf[off:off + len(ena)] = ena
+        written_ranges["gamemdx.dll"].append((off, off + len(ena), f"{bpl_entry['name']} #{idx}"))
+
     for live_path, dname in ((live_game, "gamemdx.dll"), (live_ark, "arkmdxp4.dll")):
         tmp_path = live_path.with_name(live_path.name + ".bake.tmp")
         tmp_path.write_bytes(buffers[dname])
@@ -1011,6 +1029,8 @@ def cmd_bake(
     split_entry = [e for e in baked_entries if e["name"] == "Split SSQ Table (GF + Stock)"][0]
     tests = verify_split_ssq_live_x64(stock_game_pe, split_entry)
     print(f"  [LIVE x64] Baked Split SSQ Table passed {tests}/{tests} CPU executions ({len(decoded)} entries)")
+    bpl_tests = verify_bpl_loop_live_x64(stock_game_pe, buffers["gamemdx.dll"], bpl_meta)
+    print(f"  [LIVE x64] Baked Service Menu BPL Loop & Skip Song passed {bpl_tests}/{bpl_tests} CPU executions")
 
     # Remove all baked entries from Spice2x JSON
     if patch_json and patch_json.is_file():
@@ -2857,14 +2877,757 @@ def cmd_port(old_dir: Path, old_json_path: Path, new_dir: Path, out_path: Path |
 
 
 # ---------------------------------------------------------------------------
-# Subcommand: setup-service-menu (add SOUND/INPUT/RENDER/BOMB offset UI to XMLs)
+# Baked Patch #9: Service Menu BPL Battle Loop & Hold-START Skip Song
 # ---------------------------------------------------------------------------
 
-SERVICE_MENU_OFFSET_ITEMS = [
-    ("        SOUND OFFSET", "sound", 87, -500, 500),
-    ("        INPUT OFFSET", "input", 28, -500, 500),
-    ("        RENDER OFFSET", "render", 36, -500, 500),
-    ("        BOMB FRAME OFFSET", "bomb", 1, -50, 50),
+def ensure_bpl_exec_section(buf: bytearray, size: int = 0x1000) -> tuple[int, int]:
+    """
+    Append a clean 4 KB executable `.bpl` section to `gamemdx.dll` without
+    modifying TimeDateStamp, AddressOfEntryPoint, or any existing section's
+    VA/RawPtr/RawSize (preserving Spice2x PE ID and all existing JSON offsets).
+    Returns (section_vaddr, section_raw_ptr).
+    """
+    pe_off = struct.unpack_from("<I", buf, 0x3C)[0]
+    nsect = struct.unpack_from("<H", buf, pe_off + 6)[0]
+    optsz = struct.unpack_from("<H", buf, pe_off + 20)[0]
+    sect_align = struct.unpack_from("<I", buf, pe_off + 24 + 32)[0]
+    file_align = struct.unpack_from("<I", buf, pe_off + 24 + 36)[0]
+    hdr_size = struct.unpack_from("<I", buf, pe_off + 24 + 60)[0]
+    sect_tbl = pe_off + 24 + optsz
+
+    max_va_end = 0
+    max_raw_end = 0
+    for i in range(nsect):
+        sh = sect_tbl + i * 40
+        name = bytes(buf[sh:sh + 8]).rstrip(b"\x00")
+        vs, va, rs, rp = struct.unpack_from("<4I", buf, sh + 8)
+        if name == b".bpl":
+            return va, rp
+        max_va_end = max(max_va_end, va + max(vs, rs))
+        max_raw_end = max(max_raw_end, rp + rs)
+
+    new_sh = sect_tbl + nsect * 40
+    if new_sh + 40 > hdr_size or any(buf[new_sh:new_sh + 40]):
+        raise RuntimeError("ensure_bpl_exec_section: no free 40-byte slot in PE section header table")
+
+    new_va = (max_va_end + sect_align - 1) & ~(sect_align - 1)
+    new_rp = (max(max_raw_end, len(buf)) + file_align - 1) & ~(file_align - 1)
+    new_rs = (size + file_align - 1) & ~(file_align - 1)
+
+    if len(buf) < new_rp + new_rs:
+        buf.extend(b"\x00" * (new_rp + new_rs - len(buf)))
+
+    # IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+    chars = 0x60000020
+    struct.pack_into("<8sIIIIIIHHI", buf, new_sh, b".bpl\x00\x00\x00\x00", size, new_va, new_rs, new_rp, 0, 0, 0, 0, chars)
+    struct.pack_into("<H", buf, pe_off + 6, nsect + 1)
+    struct.pack_into("<I", buf, pe_off + 24 + 56, new_va + ((size + sect_align - 1) & ~(sect_align - 1)))
+    struct.pack_into("<I", buf, pe_off + 24 + 64, 0)  # zero PE checksum
+    return new_va, new_rp
+
+
+def _find_import_iat_rva(pe: PEImage, func_name: bytes) -> int:
+    """Locate the IAT slot RVA of an imported function by name in `pe`."""
+    pe_off = struct.unpack_from("<I", pe.data, 0x3C)[0]
+    imp_rva = struct.unpack_from("<I", pe.data, pe_off + 24 + 120)[0]
+    if not imp_rva:
+        raise RuntimeError(f"IAT lookup: no import directory for {func_name!r}")
+    imp_raw, _ = pe.rva_to_raw(imp_rva)
+    assert imp_raw is not None
+    off = imp_raw
+    while True:
+        oft, _ts, _fc, name_rva, ft = struct.unpack_from("<5I", pe.data, off)
+        if not name_rva and not ft:
+            break
+        thunk_rva = oft if oft else ft
+        t_raw, _ = pe.rva_to_raw(thunk_rva)
+        assert t_raw is not None
+        idx = 0
+        while True:
+            val = struct.unpack_from("<Q", pe.data, t_raw + idx * 8)[0]
+            if val == 0:
+                break
+            if (val & (1 << 63)) == 0:
+                ibn_raw, _ = pe.rva_to_raw(int(val))
+                if ibn_raw is not None:
+                    end = pe.data.find(b"\x00", ibn_raw + 2)
+                    if pe.data[ibn_raw + 2:end] == func_name:
+                        return ft + idx * 8
+            idx += 1
+        off += 20
+    raise RuntimeError(f"IAT lookup: {func_name!r} not found")
+
+
+def _find_pdata_func_start(pe: PEImage, rva: int) -> int:
+    for b, e in pe.pdata_funcs():
+        if b <= rva < e:
+            return b
+    raise RuntimeError(f"No .pdata RUNTIME_FUNCTION containing RVA 0x{rva:X}")
+
+
+def build_service_menu_bpl_loop(
+    pe: PEImage,
+    bpl_sec_va: int,
+    bpl_sec_raw: int,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """
+    Bake BPL Battle Loop + Hold-START Skip Song directly into `gamemdx.dll`,
+    controlled live via TEST -> GAME OPTIONS:
+      - /gameOptions/bpl_loop/current  (0=OFF, 1=ON)
+      - /gameOptions/bpl_skip/current  (0=OFF, 1=ON)
+    Zero external DLLs; all targets resolved dynamically via AOBs.
+    """
+    # 1. arkGetTestModeSettingsS32 IAT slot (via /gameOptions/max_stage/current)
+    _, ms_xrefs = pe.find_rdata_string_xrefs(b"/gameOptions/max_stage/current\x00")
+    get_int_rvas: set[int] = set()
+    for xr in ms_xrefs:
+        if pe.data[xr + 7:xr + 9] == b"\xFF\x15":
+            crva, _ = pe.raw_to_rva(xr + 7)
+            assert crva is not None
+            get_int_rvas.add(crva + 6 + struct.unpack_from("<i", pe.data, xr + 9)[0])
+    if len(get_int_rvas) != 1:
+        raise RuntimeError(f"BPL Loop: expected 1 GetTestModeSettingsS32 IAT RVA, got {len(get_int_rvas)}")
+    get_int_iat_rva = next(iter(get_int_rvas))
+
+    # 2. finish() RVA
+    fin_aob = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 59 08 48 8B F1 8B FA F6 43 20 20 75 3E 48 8B 03 44 8B C7 BA 01 02 00 00"
+    fin_hits = pe.scan_aob(fin_aob, ".text")
+    if len(fin_hits) != 1:
+        raise RuntimeError(f"BPL Loop: expected 1 finish() hit, found {len(fin_hits)}")
+    finish_rva, _ = pe.raw_to_rva(fin_hits[0])
+    assert finish_rva is not None
+
+    # 3. Result leave call site (`call finish` preceded by 0x21 + ts_total cmovne)
+    t_sec = pe.sections[".text"]
+    t_rp, t_rs, t_va = t_sec["rptr"], t_sec["rsize"], t_sec["vaddr"]
+    leave_call_raw: int | None = None
+    leave_call_rva: int | None = None
+    ts_total: int | None = None
+    for off in range(t_rp, t_rp + t_rs - 5):
+        if pe.data[off] != 0xE8:
+            continue
+        rva = t_va + (off - t_rp)
+        disp = struct.unpack_from("<i", pe.data, off + 1)[0]
+        if rva + 5 + disp != finish_rva:
+            continue
+        win = pe.data[max(t_rp, off - 0x35):off]
+        # Pattern A (0224): BA 21 00 00 00 B9 <ts> 84 C0 0F 45 D1
+        # Pattern B (0324): B9 21 00 00 00 BA <ts> 84 C0 0F 45 CA
+        m_a = re.search(rb"\xba\x21\x00\x00\x00\xb9(.{4})\x84\xc0\x0f\x45\xd1", win, re.S)
+        m_b = re.search(rb"\xb9\x21\x00\x00\x00\xba(.{4})\x84\xc0\x0f\x45\xca", win, re.S)
+        m = m_a or m_b
+        if m:
+            leave_call_raw = off
+            leave_call_rva = rva
+            ts_total = struct.unpack("<I", m.group(1))[0]
+            break
+    if leave_call_raw is None or leave_call_rva is None or ts_total is None:
+        raise RuntimeError("BPL Loop: Result leave call site not found")
+    ts_loop = ts_total - 10  # 56->46 (0224), 57->47 (0324)
+
+    # 4. Matching-set manager (rva_set), game_ptr (rva_game), struct stride (0x98/0x1D0), stage-done flag offset (0x2A/0x136)
+    ms_aob = "48 8B 05 ?? ?? ?? ?? 48 8B 88 A0 00 00 00 48 8B 80 A8 00 00 00"
+    rva_set = rva_game = stride = flag_off = None
+    off_stage = 0xC
+    for hit in pe.scan_aob(ms_aob, ".text"):
+        chunk = pe.data[hit:hit + 0x70]
+        # Must contain `add rcx, imm32` (48 81 C1 xx xx 00 00) AND `cmp dword ptr [rax+0xC], 0` (83 78 0C 00)
+        m_stride = re.search(rb"\x48\x81\xc1(.{4})", chunk, re.S)
+        m_game = re.search(rb"\x48\x8b\x15(.{4})\x48\x8b\x02\x83\x78\x0c\x00", chunk, re.S)
+        if not m_stride or not m_game:
+            continue
+        cand_stride = struct.unpack("<I", m_stride.group(1))[0]
+        if cand_stride not in (0x98, 0x1D0):
+            continue
+        # Extract flag_off from `movzx eax, byte ptr [rcx + off]` after game_ptr check
+        tail = chunk[m_game.end():]
+        m_f8 = re.search(rb"\x0f\xb6\x41(.)\xff\xc8", tail, re.S)
+        m_f32 = re.search(rb"\x0f\xb6\x81(.{4})\xff\xc8", tail, re.S)
+        if m_f8:
+            flag_off = m_f8.group(1)[0]
+        elif m_f32:
+            flag_off = struct.unpack("<I", m_f32.group(1))[0]
+        else:
+            continue
+        hit_rva, _ = pe.raw_to_rva(hit)
+        assert hit_rva is not None
+        rva_set = hit_rva + 7 + struct.unpack_from("<i", pe.data, hit + 3)[0]
+        g_off_in_chunk = m_game.start()
+        rva_game = (hit_rva + g_off_in_chunk) + 7 + struct.unpack("<i", m_game.group(1))[0]
+        stride = cand_stride
+        break
+    if rva_set is None or rva_game is None or stride is None or flag_off is None:
+        raise RuntimeError("BPL Loop: matching-set table / game_ptr not found")
+
+    # 5. DancePlaySequence::onUpdate & MatchingDancePlaySequence::onUpdate
+    _, mdp_xrefs = pe.find_rdata_string_xrefs(b"sequence::dance::MatchingDancePlaySequence::onUpdate\x00")
+    if not mdp_xrefs:
+        raise RuntimeError("BPL Skip: MatchingDancePlaySequence::onUpdate string xref not found")
+    mdp_xr_rva, _ = pe.raw_to_rva(mdp_xrefs[0])
+    assert mdp_xr_rva is not None
+    mdp_rva = _find_pdata_func_start(pe, mdp_xr_rva)
+    mdp_raw, _ = pe.rva_to_raw(mdp_rva)
+    assert mdp_raw is not None
+
+    _, hp_xrefs = pe.find_rdata_string_xrefs(b"HIGH_PRECISION_BEGIN_TICK\x00")
+    dp_rva: int | None = None
+    for xr in hp_xrefs:
+        xr_rva, _ = pe.raw_to_rva(xr)
+        assert xr_rva is not None
+        fn = _find_pdata_func_start(pe, xr_rva)
+        if fn != mdp_rva:
+            dp_rva = fn
+            break
+    if dp_rva is None:
+        raise RuntimeError("BPL Skip: DancePlaySequence::onUpdate not found")
+    dp_raw, _ = pe.rva_to_raw(dp_rva)
+    assert dp_raw is not None
+
+    # Verify both start with exact 6-byte prologue: 48 8B C4 55 41 54 (mov rax,rsp; push rbp; push r12)
+    want_prolog = b"\x48\x8B\xC4\x55\x41\x54"
+    if pe.data[dp_raw:dp_raw + 6] != want_prolog or pe.data[mdp_raw:mdp_raw + 6] != want_prolog:
+        raise RuntimeError("BPL Skip: unexpected onUpdate prologue bytes")
+
+    # 6. advance_state(), io_state RVA, arkMDXGetStart IAT RVA
+    adv_aob = "0F B7 41 2A 45 33 C9 4C 8B C1 89 14 C1 0F B7 41 2A 44 89 4C C1 04 0F B7 51 2A 41 0F B7 40 28 FF"
+    adv_hits = pe.scan_aob(adv_aob, ".text")
+    if len(adv_hits) != 1:
+        raise RuntimeError(f"BPL Skip: expected 1 advance_state hit, found {len(adv_hits)}")
+    adv_rva, _ = pe.raw_to_rva(adv_hits[0])
+    assert adv_rva is not None
+
+    io_aob = "4C 8B 1D ?? ?? ?? ?? B9 05 00 00 00 41 8B 93 98 04 00 00 C1 EA 07 80 E2 01"
+    io_hits = pe.scan_aob(io_aob, ".text")
+    io_rvas: set[int] = set()
+    for ih in io_hits:
+        ih_rva, _ = pe.raw_to_rva(ih)
+        assert ih_rva is not None
+        io_rvas.add(ih_rva + 7 + struct.unpack_from("<i", pe.data, ih + 3)[0])
+    if len(io_rvas) != 1:
+        raise RuntimeError(f"BPL Skip: expected 1 unique io_state RVA, found {[hex(x) for x in io_rvas]}")
+    io_state_rva = next(iter(io_rvas))
+
+    _, gs_xrefs = pe.find_rdata_string_xrefs(b"arkMDXGetStart\x00")
+    if len(gs_xrefs) != 1:
+        raise RuntimeError(f"BPL Skip: expected 1 arkMDXGetStart xref, found {len(gs_xrefs)}")
+    gs_xr = gs_xrefs[0]
+    # Next LEA RIP-rel within +16 bytes points to the .data function-pointer slot
+    get_start_iat_rva: int | None = None
+    for delta in range(7, 24):
+        if pe.data[gs_xr + delta:gs_xr + delta + 3] == b"\x48\x8D\x05":
+            slot_xr_rva, _ = pe.raw_to_rva(gs_xr + delta)
+            assert slot_xr_rva is not None
+            get_start_iat_rva = slot_xr_rva + 7 + struct.unpack_from("<i", pe.data, gs_xr + delta + 3)[0]
+            break
+    if get_start_iat_rva is None:
+        raise RuntimeError("BPL Skip: arkMDXGetStart .data slot not found")
+
+    # 7. Reserve 8 bytes in .data tail zero-padding for (hold_frames: u32, already_skipped: u32)
+    d_sec = pe.sections[".data"]
+    state_raw = (d_sec["rptr"] + d_sec["rsize"] - 16) & ~7
+    if pe.data[state_raw:state_raw + 8] != b"\x00" * 8:
+        raise RuntimeError("BPL Skip: .data tail zero-padding not available for 8-byte state")
+    state_rva = d_sec["vaddr"] + (state_raw - d_sec["rptr"])
+
+    # 8. Assemble shellcode + NVRAM strings inside `.bpl` section (bpl_sec_va)
+    buf = bytearray()
+    labels: dict[str, int] = {}
+    fix_rel8: list[tuple[int, str]] = []
+    fix_rel32_lbl: list[tuple[int, int, str]] = []
+    fix_rip32_rva: list[tuple[int, int, int]] = []
+
+    def mark(lbl: str) -> None:
+        labels[lbl] = len(buf)
+
+    def emit(b: bytes) -> None:
+        buf.extend(b)
+
+    def jcc8(op: int, lbl: str) -> None:
+        buf.append(op)
+        fix_rel8.append((len(buf), lbl))
+        buf.append(0)
+
+    def jmp32_rva(target_rva: int) -> None:
+        buf.append(0xE9)
+        pos = len(buf)
+        buf.extend(b"\x00\x00\x00\x00")
+        fix_rip32_rva.append((pos, len(buf), target_rva))
+
+    def call32_rva(target_rva: int) -> None:
+        buf.append(0xE8)
+        pos = len(buf)
+        buf.extend(b"\x00\x00\x00\x00")
+        fix_rip32_rva.append((pos, len(buf), target_rva))
+
+    def emit_rip32_rva(prefix: bytes, target_rva: int, suffix: bytes = b"") -> None:
+        buf.extend(prefix)
+        pos = len(buf)
+        buf.extend(b"\x00\x00\x00\x00")
+        buf.extend(suffix)
+        fix_rip32_rva.append((pos, len(buf), target_rva))
+
+    def emit_rip32_lbl(prefix: bytes, lbl: str, suffix: bytes = b"") -> None:
+        buf.extend(prefix)
+        pos = len(buf)
+        buf.extend(b"\x00\x00\x00\x00")
+        buf.extend(suffix)
+        fix_rel32_lbl.append((pos, len(buf), lbl))
+
+    def call_lbl(lbl: str) -> None:
+        buf.append(0xE8)
+        pos = len(buf)
+        buf.extend(b"\x00\x00\x00\x00")
+        fix_rel32_lbl.append((pos, len(buf), lbl))
+
+    def jcc32(op2: int, lbl: str) -> None:
+        buf.extend(bytes([0x0F, op2]))
+        pos = len(buf)
+        buf.extend(b"\x00\x00\x00\x00")
+        fix_rel32_lbl.append((pos, len(buf), lbl))
+
+    def jmp32_lbl(lbl: str) -> None:
+        buf.append(0xE9)
+        pos = len(buf)
+        buf.extend(b"\x00\x00\x00\x00")
+        fix_rel32_lbl.append((pos, len(buf), lbl))
+
+    # --- Routine 1: bpl_loop_trampoline(rcx=this, edx=nextId) ---
+    mark("bpl_loop")
+    # cmp edx, ts_total ; jne passthrough
+    emit(b"\x83\xFA" + bytes([ts_total]))
+    jcc32(0x85, "loop_pass")
+
+    # Save callee/arg regs (6 pushes = 48B + sub rsp, 0x28 = 88B -> 16B aligned after call)
+    emit(b"\x51\x52\x53\x56\x57\x41\x54")  # push rcx, rdx, rbx, rsi, rdi, r12
+    emit(b"\x48\x83\xEC\x28")              # sub rsp, 0x28
+
+    # if (arkGetTestModeSettingsS32("/gameOptions/bpl_loop/current") == 0) goto loop_restore
+    emit_rip32_lbl(b"\x48\x8D\x0D", "str_bpl_loop")
+    emit_rip32_rva(b"\xFF\x15", get_int_iat_rva)
+    emit(b"\x85\xC0")
+    jcc32(0x84, "loop_restore")
+
+    # rax = **[rva_game]
+    emit_rip32_rva(b"\x48\x8B\x05", rva_game)
+    emit(b"\x48\x85\xC0")
+    jcc32(0x84, "loop_restore")
+    emit(b"\x48\x8B\x00")
+    emit(b"\x48\x85\xC0")
+    jcc32(0x84, "loop_restore")
+
+    # if (*(int*)(rax + off_stage) < 1) goto loop_restore
+    emit(b"\x83\x78" + bytes([off_stage, 1]))
+    jcc32(0x8C, "loop_restore")
+
+    # *(int*)(rax + off_stage) = 0
+    emit(b"\xC7\x40" + bytes([off_stage]) + b"\x00\x00\x00\x00")
+
+    # Rewrite saved edx on stack (rsp+0x28 + 4*8 = rsp+0x48) to ts_loop
+    emit(b"\xC7\x44\x24\x48" + struct.pack("<I", ts_loop))
+
+    # Resolve active matching-set name std::string at rax+0x60 (capacity at rax+0x78)
+    # rbx = (*(u64*)(rax+0x78) >= 0x10) ? *(char**)(rax+0x60) : (char*)(rax+0x60)
+    emit(b"\x48\x8D\x58\x60")              # lea rbx, [rax+0x60]
+    emit(b"\x48\x83\x78\x78\x10")          # cmp qword ptr [rax+0x78], 0x10
+    jcc8(0x72, "name_ready")               # jb name_ready
+    emit(b"\x48\x8B\x1B")                  # mov rbx, [rbx]
+    mark("name_ready")
+    emit(b"\x48\x85\xDB")                  # test rbx, rbx
+    jcc8(0x74, "loop_restore")
+    emit(b"\x80\x3B\x00")                  # cmp byte ptr [rbx], 0
+    jcc8(0x74, "loop_restore")
+
+    # Scan matching-set vector: [rva_set]->(+0xA0 .. +0xA8), stride, strcmp(cur+0xC, rbx)
+    emit_rip32_rva(b"\x48\x8B\x05", rva_set)
+    emit(b"\x48\x85\xC0")
+    jcc8(0x74, "loop_restore")
+    emit(b"\x48\x8B\xB0\xA0\x00\x00\x00")  # mov rsi, [rax+0xA0] (cur)
+    emit(b"\x4C\x8B\xA0\xA8\x00\x00\x00")  # mov r12, [rax+0xA8] (end)
+    emit(b"\x48\x85\xF6")
+    jcc8(0x74, "loop_restore")
+
+    mark("set_loop")
+    emit(b"\x49\x39\xF4")                  # cmp r12, rsi
+    jcc8(0x76, "loop_restore")             # jbe loop_restore (cur >= end)
+    # inline strcmp(rsi+0xC, rbx) using rdi, rcx, al, dl
+    emit(b"\x48\x8D\x7E\x0C")              # lea rdi, [rsi+0xC]
+    emit(b"\x48\x89\xD9")                  # mov rcx, rbx
+    mark("cmp_ch")
+    emit(b"\x8A\x07")                      # mov al, [rdi]
+    emit(b"\x3A\x01")                      # cmp al, [rcx]
+    jcc8(0x75, "set_next")                 # jne set_next
+    emit(b"\x84\xC0")                      # test al, al
+    jcc8(0x74, "set_found")                # je set_found
+    emit(b"\x48\xFF\xC7\x48\xFF\xC1")      # inc rdi; inc rcx
+    jcc8(0xEB, "cmp_ch")
+    mark("set_found")
+    # *(uint8_t*)(rsi + flag_off) = 0
+    if flag_off < 0x80:
+        emit(b"\xC6\x46" + bytes([flag_off, 0]))
+    else:
+        emit(b"\xC6\x86" + struct.pack("<I", flag_off) + b"\x00")
+    jcc8(0xEB, "loop_restore")
+
+    mark("set_next")
+    emit(b"\x48\x81\xC6" + struct.pack("<I", stride))  # add rsi, stride
+    jcc8(0xEB, "set_loop")
+
+    mark("loop_restore")
+    emit(b"\x48\x83\xC4\x28")
+    emit(b"\x41\x5C\x5F\x5E\x5B\x5A\x59")  # pop r12, rdi, rsi, rbx, rdx, rcx
+    mark("loop_pass")
+    jmp32_rva(finish_rva)
+
+    # Align to 16 bytes
+    while len(buf) % 16:
+        buf.append(0xCC)
+
+    # --- Routine 2: bpl_skip_dp_stub (hooks DancePlaySequence::onUpdate) ---
+    mark("skip_dp")
+    # Save rcx, call bpl_skip_common(rcx, edx=7, r8d=8), restore rcx, run orig 6B, jmp dp+6
+    emit(b"\x51\x48\x83\xEC\x20")          # push rcx; sub rsp, 0x20 (aligned!)
+    emit(b"\xBA\x07\x00\x00\x00")          # mov edx, 7
+    emit(b"\x41\xB8\x08\x00\x00\x00")      # mov r8d, 8
+    call_lbl("skip_common")
+    emit(b"\x48\x83\xC4\x20\x59")          # add rsp, 0x20; pop rcx
+    emit(want_prolog)
+    jmp32_rva(dp_rva + 6)
+
+    while len(buf) % 16:
+        buf.append(0xCC)
+
+    # --- Routine 3: bpl_skip_mdp_stub (hooks MatchingDancePlaySequence::onUpdate) ---
+    mark("skip_mdp")
+    emit(b"\x51\x48\x83\xEC\x20")
+    emit(b"\xBA\x0B\x00\x00\x00")          # mov edx, 11
+    emit(b"\x41\xB8\x0C\x00\x00\x00")      # mov r8d, 12
+    call_lbl("skip_common")
+    emit(b"\x48\x83\xC4\x20\x59")
+    emit(want_prolog)
+    jmp32_rva(mdp_rva + 6)
+
+    while len(buf) % 16:
+        buf.append(0xCC)
+
+    # --- Routine 4: skip_common(rcx=this, edx=expect_state, r8d=target_state) ---
+    # Uses 8 bytes at state_rva: [0]=hold_frames (u32), [4]=already_skipped (u32)
+    mark("skip_common")
+    emit(b"\x53\x56\x57\x41\x54\x41\x55")  # 5 pushes (40B) + sub rsp, 0x30 (48B) -> 88B + 8B ret = 96B (16B aligned)
+    emit(b"\x48\x83\xEC\x30")
+    emit(b"\x48\x89\xCB")                  # mov rbx, rcx (this)
+    emit(b"\x89\xD6")                      # mov esi, edx (expect_state)
+    emit(b"\x89\xC7")                      # nop? no: mov r12d, r8d -> 45 89 C4
+    buf[-2:] = b"\x45\x89\xC4"             # mov r12d, r8d (target_state)
+
+    emit(b"\x48\x85\xDB")
+    jcc32(0x84, "skip_ret")
+    # cur_idx = *(u16*)(rbx + 0x92); if (cur_idx >= 0x20) ret
+    emit(b"\x0F\xB7\x83\x92\x00\x00\x00")  # movzx eax, word ptr [rbx+0x92]
+    emit(b"\x83\xF8\x20")
+    jcc32(0x83, "skip_ret")
+    # cur_state = *(u32*)(rbx + 0x68 + rax*8)
+    emit(b"\x3B\x74\xC3\x68")              # cmp esi, dword ptr [rbx+rax*8+0x68]
+    jcc8(0x74, "state_match")
+    # Not in playing state: reset hold_frames and already_skipped to 0
+    emit_rip32_rva(b"\x48\x8D\x05", state_rva)
+    emit(b"\x48\xC7\x00\x00\x00\x00\x00")  # mov qword ptr [rax], 0
+    jmp32_lbl("skip_ret")
+
+    mark("state_match")
+    # Check Service Menu toggle: arkGetTestModeSettingsS32("/gameOptions/bpl_skip/current")
+    emit_rip32_lbl(b"\x48\x8D\x0D", "str_bpl_skip")
+    emit_rip32_rva(b"\xFF\x15", get_int_iat_rva)
+    emit(b"\x85\xC0")
+    jcc32(0x84, "skip_reset_hold")
+
+    # Poll P1 (0) and P2 (1) START via io_state bit 0 AND arkMDXGetStart(p, &b1, &b2)
+    emit(b"\x31\xFF")                      # xor edi, edi (p = 0)
+    mark("poll_player")
+    emit(b"\x83\xFF\x02")
+    jcc32(0x83, "skip_reset_hold")         # neither player holding START
+
+    # Check io_state: rdx = [io_state_rva]; if (rdx) check ((*(u32*)(rdx+p*0x498+8) | *(u32*)(rdx+p*0x498+4)) & 1)
+    emit_rip32_rva(b"\x48\x8B\x15", io_state_rva)
+    emit(b"\x48\x85\xD2")
+    jcc8(0x74, "try_get_start")
+    emit(b"\x69\xC7\x98\x04\x00\x00")      # imul eax, edi, 0x498
+    emit(b"\x8B\x4C\x02\x08")              # mov ecx, [rdx+rax+8]
+    emit(b"\x0B\x4C\x02\x04")              # or  ecx, [rdx+rax+4]
+    emit(b"\xF6\xC1\x01")                  # test cl, 1
+    jcc8(0x75, "start_held")
+
+    mark("try_get_start")
+    emit_rip32_rva(b"\x48\x8B\x05", get_start_iat_rva)
+    emit(b"\x48\x85\xC0")
+    jcc8(0x74, "next_player")
+    emit(b"\xC6\x44\x24\x20\x00")          # byte [rsp+0x20] = 0
+    emit(b"\xC6\x44\x24\x21\x00")          # byte [rsp+0x21] = 0
+    emit(b"\x89\xF9")                      # mov ecx, edi (player)
+    emit(b"\x48\x8D\x54\x24\x20")          # lea rdx, [rsp+0x20]
+    emit(b"\x4C\x8D\x44\x24\x21")          # lea r8,  [rsp+0x21]
+    emit(b"\xFF\xD0")                      # call rax
+    emit(b"\x8A\x44\x24\x20")
+    emit(b"\x0A\x44\x24\x21")
+    emit(b"\x84\xC0")
+    jcc8(0x75, "start_held")
+    mark("next_player")
+    emit(b"\xFF\xC7")                      # inc edi
+    jcc8(0xEB, "poll_player")
+
+    mark("start_held")
+    emit_rip32_rva(b"\x48\x8D\x05", state_rva)
+    emit(b"\x83\x78\x04\x00")              # cmp dword ptr [rax+4], 0 (already_skipped)
+    jcc8(0x75, "skip_ret")
+    emit(b"\x8B\x08\xFF\xC1\x89\x08")      # mov ecx,[rax]; inc ecx; mov [rax],ecx
+    emit(b"\x83\xF9\x18")                  # cmp ecx, 24 (~400ms at 60 FPS)
+    jcc8(0x72, "skip_ret")
+    emit(b"\xC7\x40\x04\x01\x00\x00\x00")  # already_skipped = 1
+    emit(b"\x48\x8D\x4B\x68")              # lea rcx, [rbx+0x68]
+    emit(b"\x44\x89\xE2")                  # mov edx, r12d (target_state)
+    call32_rva(adv_rva)
+    jcc8(0xEB, "skip_ret")
+
+    mark("skip_reset_hold")
+    emit_rip32_rva(b"\x48\x8D\x05", state_rva)
+    emit(b"\xC7\x00\x00\x00\x00\x00")      # hold_frames = 0
+    emit(b"\xC7\x40\x04\x00\x00\x00\x00")  # already_skipped = 0
+
+    mark("skip_ret")
+    emit(b"\x48\x83\xC4\x30")
+    emit(b"\x41\x5D\x41\x5C\x5F\x5E\x5B\xC3")
+
+    # Align & emit NVRAM path strings inside `.bpl`
+    while len(buf) % 16:
+        buf.append(0x00)
+    mark("str_bpl_loop")
+    emit(b"/gameOptions/bpl_loop/current\x00")
+    while len(buf) % 16:
+        buf.append(0x00)
+    mark("str_bpl_skip")
+    emit(b"/gameOptions/bpl_skip/current\x00")
+
+    # Resolve all fixups
+    for pos, lbl in fix_rel8:
+        delta = labels[lbl] - (pos + 1)
+        if not (-128 <= delta <= 127):
+            raise RuntimeError(f"BPL Loop: rel8 overflow to {lbl}: {delta}")
+        buf[pos] = delta & 0xFF
+    for pos, next_pos, lbl in fix_rel32_lbl:
+        struct.pack_into("<i", buf, pos, labels[lbl] - next_pos)
+    for pos, next_pos, target_rva in fix_rip32_rva:
+        struct.pack_into("<i", buf, pos, target_rva - (bpl_sec_va + next_pos))
+
+    # Build the 3 hook patches in `.text` + 1 blob patch in `.bpl`
+    loop_tramp_rva = bpl_sec_va + labels["bpl_loop"]
+    skip_dp_rva = bpl_sec_va + labels["skip_dp"]
+    skip_mdp_rva = bpl_sec_va + labels["skip_mdp"]
+
+    call_loop_ena = b"\xE8" + struct.pack("<i", loop_tramp_rva - (leave_call_rva + 5))
+    jmp_dp_ena = b"\xE9" + struct.pack("<i", skip_dp_rva - (dp_rva + 5)) + b"\x90"
+    jmp_mdp_ena = b"\xE9" + struct.pack("<i", skip_mdp_rva - (mdp_rva + 5)) + b"\x90"
+
+    print(
+        f"  [BUILD] Service Menu BPL Loop & Skip Song: .bpl@0x{bpl_sec_va:X} ({len(buf)} B), "
+        f"TS {ts_total}->{ts_loop}, stride=0x{stride:X}, flag=+0x{flag_off:X}"
+    )
+
+    entry = {
+        "name": "Service Menu BPL Loop & Skip Song",
+        "description": "Baked BPL Battle Loop + Hold-START Skip Song controlled live via TEST -> GAME OPTIONS.",
+        "gameCode": "MDX",
+        "type": "memory",
+        "patches": [
+            {
+                "dllName": "gamemdx.dll",
+                "offset": bpl_sec_raw,
+                "dataDisabled": ("00" * len(buf)),
+                "dataEnabled": buf.hex().upper(),
+            },
+            {
+                "dllName": "gamemdx.dll",
+                "offset": leave_call_raw,
+                "dataDisabled": pe.data[leave_call_raw:leave_call_raw + 5].hex().upper(),
+                "dataEnabled": call_loop_ena.hex().upper(),
+            },
+            {
+                "dllName": "gamemdx.dll",
+                "offset": dp_raw,
+                "dataDisabled": want_prolog.hex().upper(),
+                "dataEnabled": jmp_dp_ena.hex().upper(),
+            },
+            {
+                "dllName": "gamemdx.dll",
+                "offset": mdp_raw,
+                "dataDisabled": want_prolog.hex().upper(),
+                "dataEnabled": jmp_mdp_ena.hex().upper(),
+            },
+        ],
+    }
+    meta = {
+        "bpl_sec_va": bpl_sec_va,
+        "bpl_sec_raw": bpl_sec_raw,
+        "bpl_len": len(buf),
+        "loop_rva": loop_tramp_rva,
+        "skip_common_rva": bpl_sec_va + labels["skip_common"],
+        "get_int_iat_rva": get_int_iat_rva,
+        "get_start_iat_rva": get_start_iat_rva,
+        "finish_rva": finish_rva,
+        "adv_rva": adv_rva,
+        "rva_game": rva_game,
+        "rva_set": rva_set,
+        "io_state_rva": io_state_rva,
+        "state_rva": state_rva,
+        "ts_total": ts_total,
+        "ts_loop": ts_loop,
+        "stride": stride,
+        "flag_off": flag_off,
+        "off_stage": off_stage,
+    }
+    return entry, meta
+
+
+def verify_bpl_loop_live_x64(pe: PEImage, baked_buf: bytearray, meta: dict[str, int]) -> int:
+    """
+    Execute the baked `bpl_loop` and `skip_common` shellcode live on x64 CPU
+    via VirtualAlloc with mock callbacks/structs to verify 6/6 scenarios.
+    """
+    import ctypes
+
+    img_size = meta["bpl_sec_va"] + 0x10000
+    k32 = ctypes.windll.kernel32
+    k32.VirtualAlloc.restype = ctypes.c_void_p
+    k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32]
+    k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
+
+    base = k32.VirtualAlloc(None, img_size, 0x3000, 0x40)
+    if not base:
+        raise RuntimeError("BPL Loop live test: VirtualAlloc failed")
+
+    try:
+        # Copy `.bpl` section
+        bpl_bytes = bytes(baked_buf[meta["bpl_sec_raw"]:meta["bpl_sec_raw"] + meta["bpl_len"]])
+        ctypes.memmove(base + meta["bpl_sec_va"], bpl_bytes, len(bpl_bytes))
+
+        # Mock finish() stub at finish_rva: stores edx into [mock_out] and returns 0
+        # Actually use a CFUNCTYPE callback and place `mov rax, imm64; jmp rax` at finish_rva & adv_rva
+        toggle_vals = {"/gameOptions/bpl_loop/current": 0, "/gameOptions/bpl_skip/current": 0}
+        captured = {"finish_next": -1, "adv_target": -1, "start_pressed": 0}
+
+        GET_INT_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_char_p)
+        GET_START_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint8))
+        FINISH_T = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint32)
+        ADV_T = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint32)
+
+        @GET_INT_T
+        def mock_get_int(path_b: bytes) -> int:
+            return toggle_vals.get(path_b.decode("ascii"), 0)
+
+        @GET_START_T
+        def mock_get_start(player: int, b1, b2) -> int:
+            if player == 0 and captured["start_pressed"]:
+                b1[0] = 1
+            return 0
+
+        @FINISH_T
+        def mock_finish(_this: int, next_id: int) -> None:
+            captured["finish_next"] = next_id
+
+        @ADV_T
+        def mock_adv(_sm: int, tgt: int) -> None:
+            captured["adv_target"] = tgt
+
+        def write_abs_jmp(rva: int, fn_ptr: int) -> None:
+            stub = b"\x48\xB8" + struct.pack("<Q", fn_ptr) + b"\xFF\xE0"
+            ctypes.memmove(base + rva, stub, len(stub))
+
+        write_abs_jmp(meta["finish_rva"], ctypes.cast(mock_finish, ctypes.c_void_p).value)
+        write_abs_jmp(meta["adv_rva"], ctypes.cast(mock_adv, ctypes.c_void_p).value)
+        ctypes.memmove(base + meta["get_int_iat_rva"], struct.pack("<Q", ctypes.cast(mock_get_int, ctypes.c_void_p).value), 8)
+        ctypes.memmove(base + meta["get_start_iat_rva"], struct.pack("<Q", ctypes.cast(mock_get_start, ctypes.c_void_p).value), 8)
+
+        # Build mock game struct + set_mgr vector
+        game_obj = (ctypes.c_uint8 * 0x100)()
+        game_ptr_holder = ctypes.c_uint64(ctypes.addressof(game_obj))
+        ctypes.memmove(base + meta["rva_game"], struct.pack("<Q", ctypes.addressof(game_ptr_holder)), 8)
+
+        # Small-string name "SET_A\0" at game_obj + 0x60, capacity 0x0F at +0x78
+        name_b = b"SET_A\x00"
+        ctypes.memmove(ctypes.addressof(game_obj) + 0x60, name_b, len(name_b))
+        ctypes.memmove(ctypes.addressof(game_obj) + 0x78, struct.pack("<Q", 0x0F), 8)
+
+        stride = meta["stride"]
+        vec_buf = (ctypes.c_uint8 * (stride * 2))()
+        ctypes.memmove(ctypes.addressof(vec_buf) + 0x0C, b"OTHER\x00", 6)
+        ctypes.memmove(ctypes.addressof(vec_buf) + stride + 0x0C, name_b, len(name_b))
+        set_mgr = (ctypes.c_uint8 * 0xC0)()
+        ctypes.memmove(ctypes.addressof(set_mgr) + 0xA0, struct.pack("<Q", ctypes.addressof(vec_buf)), 8)
+        ctypes.memmove(ctypes.addressof(set_mgr) + 0xA8, struct.pack("<Q", ctypes.addressof(vec_buf) + stride * 2), 8)
+        ctypes.memmove(base + meta["rva_set"], struct.pack("<Q", ctypes.addressof(set_mgr)), 8)
+
+        loop_fn = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint32)(base + meta["loop_rva"])
+
+        # Test 1: bpl_loop=0 (OFF), stage=1 -> finish receives ts_total, stage & flag untouched
+        toggle_vals["/gameOptions/bpl_loop/current"] = 0
+        ctypes.memmove(ctypes.addressof(game_obj) + meta["off_stage"], struct.pack("<i", 1), 4)
+        vec_buf[stride + meta["flag_off"]] = 1
+        captured["finish_next"] = -1
+        loop_fn(0x1234, meta["ts_total"])
+        assert captured["finish_next"] == meta["ts_total"], f"Test 1 failed: {captured}"
+        assert vec_buf[stride + meta["flag_off"]] == 1
+
+        # Test 2: bpl_loop=1 (ON), stage=1 -> finish receives ts_loop, stage=0, flag=0
+        toggle_vals["/gameOptions/bpl_loop/current"] = 1
+        captured["finish_next"] = -1
+        loop_fn(0x1234, meta["ts_total"])
+        assert captured["finish_next"] == meta["ts_loop"], f"Test 2 failed: {captured}"
+        stage_after = struct.unpack_from("<i", bytes(game_obj), meta["off_stage"])[0]
+        assert stage_after == 0, f"Test 2 stage not reset: {stage_after}"
+        assert vec_buf[stride + meta["flag_off"]] == 0, "Test 2 matching-set flag not cleared"
+
+        # Test 3: bpl_loop=1 (ON), stage=0 -> finish receives ts_total (does not loop on stage 0)
+        captured["finish_next"] = -1
+        loop_fn(0x1234, meta["ts_total"])
+        assert captured["finish_next"] == meta["ts_total"], f"Test 3 failed: {captured}"
+
+        # Test 4-6: skip_common(this, expect_state=7, target_state=8)
+        skip_fn = ctypes.CFUNCTYPE(None, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32)(base + meta["skip_common_rva"])
+        seq_obj = (ctypes.c_uint8 * 0x100)()
+        ctypes.memmove(ctypes.addressof(seq_obj) + 0x92, struct.pack("<H", 0), 2)
+        ctypes.memmove(ctypes.addressof(seq_obj) + 0x68, struct.pack("<I", 7), 4)
+
+        # Test 4: bpl_skip=0 (OFF), START held 30 frames -> never skips
+        toggle_vals["/gameOptions/bpl_skip/current"] = 0
+        captured["start_pressed"] = 1
+        captured["adv_target"] = -1
+        for _ in range(30):
+            skip_fn(ctypes.addressof(seq_obj), 7, 8)
+        assert captured["adv_target"] == -1, "Test 4 failed: skipped when OFF"
+
+        # Test 5: bpl_skip=1 (ON), START held 23 frames -> not yet skipped
+        toggle_vals["/gameOptions/bpl_skip/current"] = 1
+        for _ in range(23):
+            skip_fn(ctypes.addressof(seq_obj), 7, 8)
+        assert captured["adv_target"] == -1, "Test 5 failed: skipped too early"
+
+        # Test 6: 24th frame -> calls advance_state(seq+0x68, 8)
+        skip_fn(ctypes.addressof(seq_obj), 7, 8)
+        assert captured["adv_target"] == 8, f"Test 6 failed: {captured}"
+        return 6
+    finally:
+        k32.VirtualFree(base, 0, 0x8000)
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: setup-service-menu (add SOUND/INPUT/RENDER/BOMB + BPL UI to XMLs)
+# ---------------------------------------------------------------------------
+
+SERVICE_MENU_OFFSET_ITEMS: list[tuple[str, str, int, int, int, tuple[str, ...] | None]] = [
+    ("        SOUND OFFSET", "sound", 87, -500, 500, None),
+    ("        INPUT OFFSET", "input", 28, -500, 500, None),
+    ("        RENDER OFFSET", "render", 36, -500, 500, None),
+    ("        BOMB FRAME OFFSET", "bomb", 1, -50, 50, None),
+    ("        BPL BATTLE LOOP", "bpl_loop", 0, 0, 1, ("OFF", "ON")),
+    ("        HOLD START SKIP SONG", "bpl_skip", 0, 0, 1, ("OFF", "ON")),
 ]
 
 
@@ -2896,7 +3659,11 @@ def _patch_testmodelayout(path: Path) -> str:
     g1 = txt.find("</gameOptions>", g0) + len("</gameOptions>")
     block = txt[g0:g1]
 
-    if '<name __type="str">sound</name>' in block:
+    missing_items = [
+        it for it in SERVICE_MENU_OFFSET_ITEMS
+        if f'<name __type="str">{it[1]}</name>' not in block
+    ]
+    if not missing_items:
         return "already patched"
 
     # Match <itemCount> and <itemCursor>
@@ -2929,23 +3696,29 @@ def _patch_testmodelayout(path: Path) -> str:
     prev_y = int(prev_y_m.group(1))
     indent = items[factset_idx].group(1)
 
-    # Build the 4 new offset items right before factset, spaced by +2 Y
-    n_add = len(SERVICE_MENU_OFFSET_ITEMS)
+    # Build the missing items right before factset, spaced by +2 Y
+    n_add = len(missing_items)
     y_shift = n_add * 2
     inserted_chunks: list[str] = []
-    for k, (lbl, name, _f, _mn, _mx) in enumerate(SERVICE_MENU_OFFSET_ITEMS):
+    for k, (lbl, name, _f, _mn, _mx, val_labels) in enumerate(missing_items):
         item_num = factset_idx + k
         pos_y = prev_y + (k + 1) * 2
+        sel_lines = [
+            f"{indent}  <selected>",
+            f'{indent}    <action __type="str">value</action>',
+            f'{indent}    <name __type="str">{name}</name>',
+        ]
+        if val_labels:
+            for vi, vtxt in enumerate(val_labels):
+                sel_lines.append(f'{indent}    <value{vi} __type="str">{vtxt}</value{vi}>')
+        sel_lines.append(f"{indent}  </selected>")
         chunk = eol.join([
             f"{indent}<item{item_num}>",
             f'{indent}  <label __type="str">{lbl}</label>',
             f'{indent}  <align __type="str">left</align>',
             f'{indent}  <positionX __type="s32">31</positionX>',
             f'{indent}  <positionY __type="s32">{pos_y}</positionY>',
-            f"{indent}  <selected>",
-            f'{indent}    <action __type="str">value</action>',
-            f'{indent}    <name __type="str">{name}</name>',
-            f"{indent}  </selected>",
+            *sel_lines,
             f"{indent}</item{item_num}>",
         ])
         inserted_chunks.append(chunk)
@@ -3008,11 +3781,12 @@ def _patch_testmode_v(path: Path) -> str:
     if g1 == -1:
         raise RuntimeError(f"{path}: missing </gameOptions>")
     block = txt[g0:g1]
-    if "<sound>" in block:
+    missing_items = [it for it in SERVICE_MENU_OFFSET_ITEMS if f"<{it[1]}>" not in block]
+    if not missing_items:
         return "already patched"
 
     chunks: list[str] = []
-    for _lbl, name, factory, vmin, vmax in SERVICE_MENU_OFFSET_ITEMS:
+    for _lbl, name, factory, vmin, vmax, _vals in missing_items:
         chunks.append(eol.join([
             f"    <{name}>",
             f'      <factory __type="s32">{factory}</factory>',
@@ -3028,7 +3802,7 @@ def _patch_testmode_v(path: Path) -> str:
     _validate_shiftjis_xml(new_raw, path.name)
     _backup_once(path)
     path.write_bytes(new_raw)
-    return "patched (+sound/input/render/bomb)"
+    return f"patched (+{'/'.join(it[1] for it in missing_items)})"
 
 
 def cmd_setup_service_menu(target_dir: Path) -> int:
@@ -3060,7 +3834,17 @@ def cmd_setup_service_menu(target_dir: Path) -> int:
         nv_dir.mkdir(parents=True, exist_ok=True)
         print(f"  [NVRAM] Backed up conf/nvram -> conf/nvram.orig.bak and created fresh empty conf/nvram")
     elif nv_bak.exists():
-        print(f"  [NVRAM] conf/nvram.orig.bak already exists (left conf/nvram untouched)")
+        # If prop/testmode-v.xml gained new keys (e.g. bpl_loop/bpl_skip), clear only
+        # cached testmode-v.{xml,crc} inside conf/nvram/0..3 so AVS2 re-seeds them
+        # without losing ea3-config.xml or bookkeeping.
+        if tv_status.startswith("patched"):
+            removed_nv = 0
+            for nv_file in list(nv_dir.glob("*/testmode-v.xml")) + list(nv_dir.glob("*/testmode-v.crc")):
+                nv_file.unlink()
+                removed_nv += 1
+            print(f"  [NVRAM] Cleared {removed_nv} cached testmode-v file(s) in conf/nvram/* so AVS2 re-seeds new keys")
+        else:
+            print(f"  [NVRAM] conf/nvram.orig.bak already exists (left conf/nvram untouched)")
 
     print(
         "\nDone! Next steps:\n"
