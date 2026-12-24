@@ -3111,13 +3111,14 @@ def build_service_menu_bpl_loop(
     if len(gs_xrefs) != 1:
         raise RuntimeError(f"BPL Skip: expected 1 arkMDXGetStart xref, found {len(gs_xrefs)}")
     gs_xr = gs_xrefs[0]
-    # Next LEA RIP-rel within +16 bytes points to the .data function-pointer slot
+    # Table init pairs: lea rax, [slot] (gs_xr - 11); mov [rbp+off], rax; lea rax, ["arkMDXGetStart"] (gs_xr)
     get_start_iat_rva: int | None = None
     for delta in range(7, 24):
-        if pe.data[gs_xr + delta:gs_xr + delta + 3] == b"\x48\x8D\x05":
-            slot_xr_rva, _ = pe.raw_to_rva(gs_xr + delta)
+        cand = gs_xr - delta
+        if cand >= 0 and pe.data[cand:cand + 3] == b"\x48\x8D\x05":
+            slot_xr_rva, _ = pe.raw_to_rva(cand)
             assert slot_xr_rva is not None
-            get_start_iat_rva = slot_xr_rva + 7 + struct.unpack_from("<i", pe.data, gs_xr + delta + 3)[0]
+            get_start_iat_rva = slot_xr_rva + 7 + struct.unpack_from("<i", pe.data, cand + 3)[0]
             break
     if get_start_iat_rva is None:
         raise RuntimeError("BPL Skip: arkMDXGetStart .data slot not found")

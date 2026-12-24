@@ -30,9 +30,11 @@ constexpr unsigned char FRAME_PING         = 0x08;
 constexpr unsigned char FRAME_PONG         = 0x09;
 
 constexpr size_t FRAME_MAX = 64 * 1024;
-constexpr unsigned short PAIRING_PORT = 5703;
-constexpr unsigned short LIBCOMM_PORT = 6198;
-constexpr unsigned short UDP_TAG_MAGIC = 0xB910;
+constexpr unsigned short AVS_UDP_PORT_1   = 5854;
+constexpr unsigned short AVS_UDP_PORT_2   = 5924;
+constexpr unsigned short LIBCOMM_UDP_PORT = 6198;
+constexpr unsigned short LIBCOMM_TCP_PORT = 5700;
+constexpr unsigned short UDP_TAG_MAGIC    = 0xB910;
 constexpr DWORD PING_INTERVAL_MS = 15000;
 constexpr DWORD IDLE_TIMEOUT_MS  = 45000;
 
@@ -51,7 +53,9 @@ struct Config {
 };
 
 using GetTestModeS32Fn = int (*)(const char*, int*);
+using AvsCrc16Fn       = unsigned short (*)(unsigned short, const void*, unsigned int);
 GetTestModeS32Fn g_getTestModeS32 = nullptr;
+AvsCrc16Fn       g_avsCrc16       = nullptr;
 
 using BindFn        = int (WSAAPI*)(SOCKET, const sockaddr*, int);
 using SendToFn      = int (WSAAPI*)(SOCKET, const char*, int, int, const sockaddr*, int);
@@ -72,13 +76,22 @@ FILE* g_logFile = nullptr;
 
 std::atomic<bool> g_running{ true };
 std::atomic<bool> g_authenticated{ false };
+std::atomic<unsigned char> g_myPeerId{ 0 };
 std::atomic<unsigned char> g_lastSeenUdpPeerId{ 2 };
 std::atomic<unsigned int> g_nextStreamId{ 1 };
-std::atomic<unsigned long> g_udpBindIp5703{ 0 };
+std::atomic<unsigned long> g_udpBindIp5854{ 0 };
+std::atomic<unsigned long> g_udpBindIp5924{ 0 };
 std::atomic<unsigned long> g_udpBindIp6198{ 0 };
+std::atomic<unsigned long> g_udpBindIp5700{ 0 };
 std::atomic<unsigned long> g_libcommTcpBindIp{ 0 };
+std::atomic<unsigned long> g_relayServerIp{ 0 };
+std::atomic<unsigned long> g_localLanIp{ 0 };
 std::atomic<unsigned int> g_udpTxLogCount{ 0 };
 std::atomic<unsigned int> g_udpRxLogCount{ 0 };
+std::atomic<unsigned int> g_udp6198TxLogCount{ 0 };
+std::atomic<unsigned int> g_udp6198RxLogCount{ 0 };
+std::atomic<unsigned int> g_udp5700TxLogCount{ 0 };
+std::atomic<unsigned int> g_udp5700RxLogCount{ 0 };
 
 std::mutex g_relaySendMutex;
 SOCKET g_relaySocket = INVALID_SOCKET;
@@ -272,6 +285,18 @@ GetTestModeS32Fn ResolveTestModeGetter() {
     }
   }
   return nullptr;
+}
+
+AvsCrc16Fn ResolveAvsCrc16() {
+  if (g_avsCrc16) return g_avsCrc16;
+  HMODULE h = GetModuleHandleA("libavs-win64.dll");
+  if (!h) return nullptr;
+  auto fn = reinterpret_cast<AvsCrc16Fn>(GetProcAddress(h, MAKEINTRESOURCEA(271)));
+  if (fn) {
+    g_avsCrc16 = fn;
+    Log("Resolved libavs-win64.dll#271 (CRC16)");
+  }
+  return fn;
 }
 
 bool ReadActiveRoomAndSide(std::string* outRoom, int* outSide) {
@@ -535,7 +560,11 @@ void InjectUdpFromVirtualPeer(unsigned char peerId, unsigned short port, const u
     g_realBind(s, reinterpret_cast<sockaddr*>(&src), sizeof(src));
   }
 
-  unsigned long destIp = (port == PAIRING_PORT) ? g_udpBindIp5703.load() : g_udpBindIp6198.load();
+  unsigned long destIp = 0;
+  if (port == AVS_UDP_PORT_1) destIp = g_udpBindIp5854.load();
+  else if (port == AVS_UDP_PORT_2) destIp = g_udpBindIp5924.load();
+  else if (port == LIBCOMM_TCP_PORT) destIp = g_udpBindIp5700.load();
+  else destIp = g_udpBindIp6198.load();
   sockaddr_in dst{};
   dst.sin_family = AF_INET;
   dst.sin_port = htons(port);
@@ -543,7 +572,11 @@ void InjectUdpFromVirtualPeer(unsigned char peerId, unsigned short port, const u
 
   int sent = g_realSendTo(s, reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
                           reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
-  if (g_udpRxLogCount.fetch_add(1) < 10) {
+  bool shouldLog = false;
+  if (port == LIBCOMM_UDP_PORT) shouldLog = (g_udp6198RxLogCount.fetch_add(1) < 10);
+  else if (port == LIBCOMM_TCP_PORT) shouldLog = (g_udp5700RxLogCount.fetch_add(1) < 10);
+  else shouldLog = (g_udpRxLogCount.fetch_add(1) < 10);
+  if (shouldLog) {
     Log("UDP RX peer=%u port=%u len=%zu -> inject=%d", peerId, port, len, sent);
   }
   g_realCloseSocket(s);
@@ -554,6 +587,13 @@ bool HandleHelloAck(const std::vector<unsigned char>& payload) {
   Log("HELLO_ACK: %s", text.c_str());
   bool ok = (text.find("\"ok\":true") != std::string::npos) ||
             (text.find("\"ok\": true") != std::string::npos);
+  if (ok) {
+    size_t pos = text.find("\"peerId\":");
+    if (pos != std::string::npos) {
+      int pid = atoi(text.c_str() + pos + 9);
+      if (pid >= 2 && pid <= 254) g_myPeerId.store(static_cast<unsigned char>(pid));
+    }
+  }
   g_authenticated.store(ok);
   return ok;
 }
@@ -601,6 +641,9 @@ DWORD WINAPI RelayThread(LPVOID) {
       continue;
     }
 
+    if (res->ai_family == AF_INET) {
+      g_relayServerIp.store(reinterpret_cast<const sockaddr_in*>(res->ai_addr)->sin_addr.S_un.S_addr);
+    }
     int connRes = g_realConnect(sock, res->ai_addr, static_cast<int>(res->ai_addrlen));
     freeaddrinfo(res);
     if (connRes == SOCKET_ERROR) {
@@ -611,6 +654,12 @@ DWORD WINAPI RelayThread(LPVOID) {
     }
 
     backoffMs = 2000;
+    sockaddr_in localName{};
+    int localLen = sizeof(localName);
+    if (getsockname(sock, reinterpret_cast<sockaddr*>(&localName), &localLen) == 0 &&
+        localName.sin_family == AF_INET) {
+      g_localLanIp.store(localName.sin_addr.S_un.S_addr);
+    }
     BOOL nodelay = TRUE;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
     {
@@ -693,7 +742,7 @@ DWORD WINAPI RelayThread(LPVOID) {
           g_lastSeenUdpPeerId.store(srcPeerId);
           const unsigned char* body = payload.data() + 1;
           size_t bodyLen = payload.size() - 1;
-          unsigned short udpPort = LIBCOMM_PORT;
+          unsigned short udpPort = LIBCOMM_UDP_PORT;
           if (bodyLen > 4 && body[0] == ((UDP_TAG_MAGIC >> 8) & 0xff) && body[1] == (UDP_TAG_MAGIC & 0xff)) {
             udpPort = static_cast<unsigned short>((static_cast<unsigned short>(body[2]) << 8) | body[3]);
             body += 4;
@@ -705,11 +754,20 @@ DWORD WINAPI RelayThread(LPVOID) {
                                   (static_cast<unsigned int>(payload[1]) << 16) |
                                   (static_cast<unsigned int>(payload[2]) << 8)  |
                                   static_cast<unsigned int>(payload[3]);
+          unsigned char openerPeerId = payload[4];
           SOCKET local = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+          if (local != INVALID_SOCKET && openerPeerId >= 2 && openerPeerId <= 254) {
+            // Bind source to 127.0.0.<openerPeerId> so Host's LibComm sees a distinct virtual peer IP
+            sockaddr_in src{};
+            src.sin_family = AF_INET;
+            src.sin_port = 0;
+            src.sin_addr.s_addr = htonl((127UL << 24) | openerPeerId);
+            g_realBind(local, reinterpret_cast<sockaddr*>(&src), sizeof(src));
+          }
           unsigned long hostIp = g_libcommTcpBindIp.load();
           sockaddr_in dst{};
           dst.sin_family = AF_INET;
-          dst.sin_port = htons(LIBCOMM_PORT);
+          dst.sin_port = htons(LIBCOMM_TCP_PORT);
           dst.sin_addr.s_addr = (hostIp != 0) ? hostIp : htonl(INADDR_LOOPBACK);
 
           bool ok = (local != INVALID_SOCKET) &&
@@ -722,9 +780,12 @@ DWORD WINAPI RelayThread(LPVOID) {
 
           if (!ok) {
             if (local != INVALID_SOCKET) g_realCloseSocket(local);
-            Log("Host TCP_OPEN stream=%u failed to connect to local :%u", streamId, LIBCOMM_PORT);
+            Log("Host TCP_OPEN stream=%u (peer=%u) failed to connect to local :%u (err=%d)",
+                streamId, openerPeerId, LIBCOMM_TCP_PORT, WSAGetLastError());
             continue;
           }
+          Log("Host TCP_OPEN stream=%u (peer=%u) connected to local :%u",
+              streamId, openerPeerId, LIBCOMM_TCP_PORT);
 
           BOOL nd = TRUE;
           setsockopt(local, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nd), sizeof(nd));
@@ -768,6 +829,53 @@ DWORD WINAPI RelayThread(LPVOID) {
                                   (static_cast<unsigned int>(payload[1]) << 16) |
                                   (static_cast<unsigned int>(payload[2]) << 8)  |
                                   static_cast<unsigned int>(payload[3]);
+          unsigned char myId = g_myPeerId.load();
+          unsigned long lanNet = g_localLanIp.load();
+          AvsCrc16Fn crcFn = (myId >= 2 && lanNet != 0) ? ResolveAvsCrc16() : nullptr;
+          if (crcFn && payload.size() >= 16) {
+            unsigned long lanHost = ntohl(lanNet);
+            unsigned char vNet[4]  = { 127, 0, 0, myId };
+            unsigned char vHost[4] = { myId, 0, 0, 127 };
+            unsigned char lNet[4]  = {
+              static_cast<unsigned char>((lanHost >> 24) & 0xff),
+              static_cast<unsigned char>((lanHost >> 16) & 0xff),
+              static_cast<unsigned char>((lanHost >> 8) & 0xff),
+              static_cast<unsigned char>(lanHost & 0xff),
+            };
+            unsigned char lHost[4] = { lNet[3], lNet[2], lNet[1], lNet[0] };
+
+            // Walk framed LibComm TCP packets ("MDX\0" + u32 type + u16 BE totalLen + u16 BE crc16)
+            size_t pos = 4;
+            while (pos + 12 <= payload.size()) {
+              unsigned char* pkt = payload.data() + pos;
+              if (pkt[0] != 'M' || pkt[1] != 'D' || pkt[2] != 'X' || pkt[3] != 0) break;
+              size_t pktLen = (static_cast<size_t>(pkt[8]) << 8) | pkt[9];
+              if (pktLen < 12 || pos + pktLen > payload.size()) break;
+
+              int rewrites = 0;
+              for (size_t i = 12; i + 4 <= pktLen; ++i) {
+                if (memcmp(pkt + i, vNet, 4) == 0) {
+                  memcpy(pkt + i, lNet, 4);
+                  ++rewrites;
+                  i += 3;
+                } else if (memcmp(pkt + i, vHost, 4) == 0) {
+                  memcpy(pkt + i, lHost, 4);
+                  ++rewrites;
+                  i += 3;
+                }
+              }
+              if (rewrites > 0) {
+                pkt[10] = 0;
+                pkt[11] = 0;
+                unsigned short crc = crcFn(0, pkt, static_cast<unsigned int>(pktLen));
+                pkt[10] = static_cast<unsigned char>((crc >> 8) & 0xff);
+                pkt[11] = static_cast<unsigned char>(crc & 0xff);
+                Log("Rewrote virtual IP 127.0.0.%u -> %u.%u.%u.%u + CRC16=0x%04X (stream=%u pktLen=%zu count=%d)",
+                    myId, lNet[0], lNet[1], lNet[2], lNet[3], crc, streamId, pktLen, rewrites);
+              }
+              pos += pktLen;
+            }
+          }
           SOCKET s = INVALID_SOCKET;
           {
             std::lock_guard<std::mutex> lock(g_streamMutex);
@@ -854,7 +962,8 @@ unsigned short GetPort(const sockaddr* address) {
 }
 
 bool IsRelayUdpPort(unsigned short port) {
-  return port == PAIRING_PORT || port == LIBCOMM_PORT;
+  return port == AVS_UDP_PORT_1 || port == AVS_UDP_PORT_2 ||
+         port == LIBCOMM_UDP_PORT || port == LIBCOMM_TCP_PORT;
 }
 
 bool IsBroadcastAddr(const sockaddr* address) {
@@ -871,7 +980,11 @@ void SendTaggedUdpBroadcast(unsigned short port, const unsigned char* data, size
   payload[2] = static_cast<unsigned char>((port >> 8) & 0xff);
   payload[3] = static_cast<unsigned char>(port & 0xff);
   memcpy(payload.data() + 4, data, len);
-  if (g_udpTxLogCount.fetch_add(1) < 10) {
+  bool shouldLog = false;
+  if (port == LIBCOMM_UDP_PORT) shouldLog = (g_udp6198TxLogCount.fetch_add(1) < 10);
+  else if (port == LIBCOMM_TCP_PORT) shouldLog = (g_udp5700TxLogCount.fetch_add(1) < 10);
+  else shouldLog = (g_udpTxLogCount.fetch_add(1) < 10);
+  if (shouldLog) {
     Log("UDP TX port=%u len=%zu", port, len);
   }
   SendRelayFrame(FRAME_UDP_BCAST, payload.data(), payload.size());
@@ -890,30 +1003,54 @@ unsigned char ExtractVirtualPeerId(const sockaddr* address) {
 extern "C" int WSAAPI HookedBind(SOCKET s, const sockaddr* name, int namelen) {
   int res = g_realBind(s, name, namelen);
   unsigned short port = GetPort(name);
-  if (res == 0 && name && name->sa_family == AF_INET && IsRelayUdpPort(port)) {
+  if (res == 0 && name && name->sa_family == AF_INET && (IsRelayUdpPort(port) || port == LIBCOMM_TCP_PORT)) {
     int sockType = 0;
     int optLen = sizeof(sockType);
     if (getsockopt(s, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&sockType), &optLen) == 0) {
       unsigned long ip = reinterpret_cast<const sockaddr_in*>(name)->sin_addr.S_un.S_addr;
-      if (sockType == SOCK_DGRAM) {
-        if (port == PAIRING_PORT) g_udpBindIp5703.store(ip);
+      if (sockType == SOCK_DGRAM && IsRelayUdpPort(port)) {
+        if (port == AVS_UDP_PORT_1) g_udpBindIp5854.store(ip);
+        else if (port == AVS_UDP_PORT_2) g_udpBindIp5924.store(ip);
+        else if (port == LIBCOMM_TCP_PORT) g_udpBindIp5700.store(ip);
         else g_udpBindIp6198.store(ip);
-      } else if (sockType == SOCK_STREAM && port == LIBCOMM_PORT) {
+      } else if (sockType == SOCK_STREAM && port == LIBCOMM_TCP_PORT) {
         g_libcommTcpBindIp.store(ip);
+        Log("Captured LibComm TCP bind on port %u", port);
       }
     }
   }
   return res;
 }
 
+bool ShouldRelayUdpPacket(unsigned short port, const sockaddr* to, bool* outSuppressLocal) {
+  *outSuppressLocal = false;
+  if (!g_config.enabled || !IsRelayUdpPort(port) || !to || to->sa_family != AF_INET) return false;
+  bool bcast = IsBroadcastAddr(to);
+  bool vpeer = ExtractVirtualPeerId(to) != 0;
+  if (bcast || vpeer) {
+    *outSuppressLocal = vpeer || !g_config.allowLan;
+    return true;
+  }
+  // For LibComm UDP (6198 & 5700), also relay non-loopback unicast when authenticated
+  if ((port == LIBCOMM_UDP_PORT || port == LIBCOMM_TCP_PORT) && g_authenticated.load()) {
+    unsigned long ip = ntohl(reinterpret_cast<const sockaddr_in*>(to)->sin_addr.S_un.S_addr);
+    if ((ip >> 24) != 127 && ip != 0) {
+      *outSuppressLocal = !g_config.allowLan;
+      return true;
+    }
+  }
+  return false;
+}
+
 extern "C" int WSAAPI HookedSendTo(SOCKET s, const char* buf, int len, int flags,
                                    const sockaddr* to, int tolen) {
   unsigned short port = GetPort(to);
-  if (g_config.enabled && IsRelayUdpPort(port) && IsBroadcastAddr(to)) {
+  bool suppressLocal = false;
+  if (ShouldRelayUdpPacket(port, to, &suppressLocal)) {
     if (len > 0) {
       SendTaggedUdpBroadcast(port, reinterpret_cast<const unsigned char*>(buf), static_cast<size_t>(len));
     }
-    if (!g_config.allowLan) return len;
+    if (suppressLocal) return len;
   }
   return g_realSendTo(s, buf, len, flags, to, tolen);
 }
@@ -923,7 +1060,8 @@ extern "C" int WSAAPI HookedWsaSendTo(SOCKET s, LPWSABUF buffers, DWORD bufferCo
                                       int tolen, LPWSAOVERLAPPED overlapped,
                                       LPWSAOVERLAPPED_COMPLETION_ROUTINE completion) {
   unsigned short port = GetPort(to);
-  if (g_config.enabled && IsRelayUdpPort(port) && IsBroadcastAddr(to)) {
+  bool suppressLocal = false;
+  if (ShouldRelayUdpPacket(port, to, &suppressLocal)) {
     size_t total = 0;
     for (DWORD i = 0; i < bufferCount; ++i) total += buffers[i].len;
     if (total > 0 && total + 5 <= FRAME_MAX) {
@@ -935,7 +1073,7 @@ extern "C" int WSAAPI HookedWsaSendTo(SOCKET s, LPWSABUF buffers, DWORD bufferCo
       }
       SendTaggedUdpBroadcast(port, payload.data(), payload.size());
     }
-    if (!g_config.allowLan) {
+    if (suppressLocal) {
       if (bytesSent) *bytesSent = static_cast<DWORD>(total);
       return 0;
     }
@@ -945,21 +1083,24 @@ extern "C" int WSAAPI HookedWsaSendTo(SOCKET s, LPWSABUF buffers, DWORD bufferCo
 
 bool ShouldRedirectConnect(const sockaddr* address, unsigned char* outTargetPeerId) {
   if (!g_config.enabled || !g_authenticated.load() || g_proxyPort == 0) return false;
-  if (GetPort(address) != LIBCOMM_PORT) return false;
+  if (!address || address->sa_family != AF_INET) return false;
+  if (GetPort(address) != LIBCOMM_TCP_PORT) return false;
+
+  const auto* sin = reinterpret_cast<const sockaddr_in*>(address);
+  unsigned long netIp = sin->sin_addr.S_un.S_addr;
+  unsigned long hostIp = ntohl(netIp);
+  if (netIp == g_relayServerIp.load() && netIp != 0) return false;
+  if (hostIp == INADDR_LOOPBACK) return false;
+
   unsigned char peerId = ExtractVirtualPeerId(address);
-  if (peerId != 0) {
-    *outTargetPeerId = peerId;
-    return true;
+  if (peerId == 0) {
+    peerId = g_lastSeenUdpPeerId.load();
   }
-  // If allow_lan=0, also redirect non-loopback port 6198 connects to last seen relay peer
-  if (!g_config.allowLan && address && address->sa_family == AF_INET) {
-    unsigned long ip = ntohl(reinterpret_cast<const sockaddr_in*>(address)->sin_addr.S_un.S_addr);
-    if ((ip >> 24) != 127) {
-      *outTargetPeerId = g_lastSeenUdpPeerId.load();
-      return true;
-    }
-  }
-  return false;
+  *outTargetPeerId = peerId;
+  Log("Redirecting TCP connect %u.%u.%u.%u:%u -> relay peer=%u",
+      (hostIp >> 24) & 0xff, (hostIp >> 16) & 0xff, (hostIp >> 8) & 0xff, hostIp & 0xff,
+      LIBCOMM_TCP_PORT, peerId);
+  return true;
 }
 
 extern "C" int WSAAPI HookedConnect(SOCKET s, const sockaddr* address, int namelen) {
